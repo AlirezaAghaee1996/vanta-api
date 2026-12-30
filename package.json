@@ -1,12 +1,21 @@
 {
   "name": "vanta-api",
-  "version": "1.5.2",
+  "version": "2.0.0",
   "description": "Advanced API features and security configuration for Node.js/MongoDB.",
   "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "src/",
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "postinstall": "node bin/create-security-config.js",
-    "test": "jest",
-    "start": "node index.js"
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js"
   },
   "keywords": [
     "api",

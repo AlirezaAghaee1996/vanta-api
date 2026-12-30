@@ -1,9 +1,23 @@
 import winston from "winston";
-import pluralize from "pluralize";
 import HandleERROR from "./handleError.js";
-import { securityConfig } from "./config.js";
+import {
+  securityConfig as globalSecurityConfig,
+  mergeSecurityConfig,
+  configureSecurityConfig,
+} from "./config.js";
+import {
+  isForbiddenField,
+  isPrototypePollutionKey,
+  escapeRegex,
+  validateSafeRegex,
+} from "./utils/security.js";
+import { castScalarValue } from "./utils/cast.js";
+import {
+  normalizePopulateInput,
+  buildPopulateStages,
+} from "./stages/populate.js";
 
-const logger = winston.createLogger({
+const defaultLogger = winston.createLogger({
   level: "info",
   format: winston.format.combine(
     winston.format.timestamp(),
@@ -12,48 +26,82 @@ const logger = winston.createLogger({
   transports: [new winston.transports.Console()],
 });
 
-const RESERVED_QUERY_KEYS = [
+const RESERVED_QUERY_KEYS = new Set([
   "page",
   "limit",
   "sort",
   "fields",
   "populate",
   "q",
-];
-const LOGICAL_OPERATORS = ["$and", "$or", "$nor"];
+]);
+
+const LOGICAL_OPERATORS = new Set(["$and", "$or", "$nor"]);
+const ARRAY_OPERATORS = new Set(["$in", "$nin"]);
 
 export class ApiFeatures {
-  constructor(model, query = {}, userRole = "") {
-    this.model = model;
+  static configure(customConfig = {}) {
+    return configureSecurityConfig(customConfig);
+  }
 
-    this.query = { ...query };
+  constructor(model, query = {}, roleOrOptions = "") {
+    this.model = model;
+    this.query = query && typeof query === "object" ? { ...query } : {};
     this.pipeline = [];
     this.manualFilters = {};
     this.useCursor = false;
+    this._pagination = null;
+    this._filterStageIndex = -1;
+    this._projectStageIndex = -1;
+    this._unsetForbiddenStageIndex = -1;
+
+    const options =
+      roleOrOptions && typeof roleOrOptions === "object"
+        ? roleOrOptions
+        : { role: roleOrOptions };
+
+    this.config = options.config
+      ? mergeSecurityConfig(globalSecurityConfig, options.config)
+      : globalSecurityConfig;
+
+    this.logger = options.logger || defaultLogger;
+
+    const requestedRole = options.role || "";
     this.userRole =
-      userRole && securityConfig.accessLevels?.[userRole] ? userRole : "guest";
+      requestedRole && this.config.accessLevels?.[requestedRole]
+        ? requestedRole
+        : "guest";
 
     this._sanitization();
   }
 
   filter() {
-    const queryFilters = this._parseQueryFilters();
+    const rawQueryFilters = this._parseQueryFilters();
+    const normalizedQueryFilters =
+      this._normalizeLogicalOperators(rawQueryFilters);
+    const sanitizedQueryFilters = this._sanitizeFilters(normalizedQueryFilters);
+    const safeQueryFilters = this._applySecurityFilters(sanitizedQueryFilters);
+
     const normalizedManualFilters = this._normalizeLogicalOperators(
       this.manualFilters,
     );
-
-    const mergedFilters = this._deepMergeFilters(
-      queryFilters,
+    const sanitizedManualFilters = this._sanitizeFilters(
       normalizedManualFilters,
     );
 
-    const sanitizedFilters = this._sanitizeFilters(mergedFilters);
+    const mergedFilters = this._deepMergeFilters(
+      safeQueryFilters,
+      sanitizedManualFilters,
+    );
 
-    const safeFilters = this._applySecurityFilters(sanitizedFilters);
-
-    if (Object.keys(safeFilters).length) {
-      this.pipeline.push({ $match: safeFilters });
+    if (Object.keys(mergedFilters).length) {
+      if (this._filterStageIndex >= 0) {
+        this.pipeline[this._filterStageIndex] = { $match: mergedFilters };
+      } else {
+        this._filterStageIndex = this.pipeline.length;
+        this.pipeline.push({ $match: mergedFilters });
+      }
     }
+
     return this;
   }
 
@@ -64,6 +112,15 @@ export class ApiFeatures {
         this.manualFilters,
         normalizedFilters,
       );
+
+      // If filter() was already called, keep the $match stage in sync
+      if (this._filterStageIndex >= 0) {
+        const sanitizedManual = this._sanitizeFilters(this.manualFilters);
+        const existingMatch = this.pipeline[this._filterStageIndex].$match || {};
+        this.pipeline[this._filterStageIndex] = {
+          $match: this._deepMergeFilters(existingMatch, sanitizedManual),
+        };
+      }
     }
 
     return this;
@@ -73,13 +130,20 @@ export class ApiFeatures {
     const q = this.query.q;
     if (!q || !Array.isArray(fields) || !fields.length) return this;
 
-    const safeQ = this._escapeRegex(String(q).trim());
+    const safeQ = escapeRegex(String(q).trim());
     if (!safeQ) return this;
 
+    const forbiddenFields = this.config.forbiddenFields || [];
+
     const conditions = fields
-      .filter((field) => typeof field === "string" && field.trim())
+      .filter(
+        (field) =>
+          typeof field === "string" &&
+          field.trim() &&
+          !isForbiddenField(field.trim(), forbiddenFields),
+      )
       .map((field) => ({
-        [field]: { $regex: safeQ, $options: "i" },
+        [field.trim()]: { $regex: safeQ, $options: "i" },
       }));
 
     if (conditions.length) {
@@ -97,7 +161,8 @@ export class ApiFeatures {
     if (!this.query.sort) return this;
 
     const sortObj = {};
-    const validFields = new Set(Object.keys(this.model.schema.paths));
+    const validFields = new Set(Object.keys(this.model?.schema?.paths || {}));
+    const forbiddenFields = this.config.forbiddenFields || [];
 
     String(this.query.sort)
       .split(",")
@@ -107,7 +172,15 @@ export class ApiFeatures {
         const direction = part.startsWith("-") ? -1 : 1;
         const field = part.replace(/^[-+]/, "");
 
-        if (validFields.has(field) || field.includes('.')) {
+        if (
+          isPrototypePollutionKey(field) ||
+          isForbiddenField(field, forbiddenFields)
+        ) {
+          this.logger.warn(`Attempt to sort by forbidden field: ${field}`);
+          return;
+        }
+
+        if (validFields.has(field) || field.includes(".")) {
           sortObj[field] = direction;
         }
       });
@@ -120,39 +193,73 @@ export class ApiFeatures {
   }
 
   limitFields(input = "") {
-    const rawFields = [input, this.query.fields].filter(Boolean).join(",");
-    const forbiddenFields = securityConfig.forbiddenFields || [];
+    const forbiddenFields = this.config.forbiddenFields || [];
 
-    const fields = rawFields
-      .split(",")
-      .map((field) => field.trim())
-      .filter(Boolean);
+    const parseFieldList = (str) =>
+      String(str || "")
+        .split(",")
+        .map((field) => field.trim())
+        .filter(Boolean);
 
-    const hasInclude = fields.some((field) => !field.startsWith("-"));
-    const hasExclude = fields.some((field) => field.startsWith("-"));
+    const devFields = parseFieldList(input);
+    const clientFields = parseFieldList(this.query.fields);
 
-    if (hasInclude && hasExclude) {
-      throw new HandleERROR("Cannot mix include and exclude fields", 400);
+    const checkNoMix = (list) => {
+      const hasInc = list.some((f) => !f.startsWith("-"));
+      const hasExc = list.some((f) => f.startsWith("-"));
+      if (hasInc && hasExc) {
+        throw new HandleERROR("Cannot mix include and exclude fields", 400);
+      }
+    };
+
+    checkNoMix(devFields);
+    checkNoMix(clientFields);
+
+    const devHasInclude = devFields.some((f) => !f.startsWith("-"));
+    const devHasExclude = devFields.some((f) => f.startsWith("-"));
+    const clientHasInclude = clientFields.some((f) => !f.startsWith("-"));
+    const clientHasExclude = clientFields.some((f) => f.startsWith("-"));
+
+    let effectiveFields = [];
+
+    if (clientHasInclude && devHasExclude) {
+      // Developer excluded fields (e.g. -__v) while client requested specific includes
+      const excludedSet = new Set(devFields.map((f) => f.replace(/^-/, "")));
+      effectiveFields = clientFields.filter(
+        (f) => !excludedSet.has(f.replace(/^-/, "")),
+      );
+    } else if (devHasInclude && clientHasExclude) {
+      const excludedSet = new Set(
+        clientFields.map((f) => f.replace(/^-/, "")),
+      );
+      effectiveFields = devFields.filter(
+        (f) => !excludedSet.has(f.replace(/^-/, "")),
+      );
+    } else {
+      effectiveFields = [...devFields, ...clientFields];
     }
 
     const project = {};
 
-    // Process user-requested fields
-    for (const field of fields) {
+    for (const field of effectiveFields) {
       const cleanField = field.replace(/^-/, "");
-      if (this._isForbiddenField(cleanField)) {
-        logger.warn(`Attempt to select forbidden field: ${cleanField}`);
+      if (
+        isPrototypePollutionKey(cleanField) ||
+        isForbiddenField(cleanField, forbiddenFields)
+      ) {
+        this.logger.warn(`Attempt to select forbidden field: ${cleanField}`);
         continue;
       }
       project[cleanField] = field.startsWith("-") ? 0 : 1;
     }
 
     if (Object.keys(project).length) {
+      this._projectStageIndex = this.pipeline.length;
       this.pipeline.push({ $project: project });
     }
 
-    // Always exclude forbidden fields in a separate unset stage
     if (forbiddenFields.length) {
+      this._unsetForbiddenStageIndex = this.pipeline.length;
       this.pipeline.push({ $unset: forbiddenFields });
     }
 
@@ -160,7 +267,7 @@ export class ApiFeatures {
   }
 
   paginate() {
-    const access = securityConfig.accessLevels?.[this.userRole] || {};
+    const access = this.config.accessLevels?.[this.userRole] || {};
     const maxLimit = access.maxLimit || 100;
 
     const page = Math.max(parseInt(this.query.page, 10) || 1, 1);
@@ -169,72 +276,136 @@ export class ApiFeatures {
       maxLimit,
     );
 
+    this._pagination = { page, limit };
     this.pipeline.push({ $skip: (page - 1) * limit }, { $limit: limit });
 
     return this;
   }
 
   populate(input = "") {
-    const populateList = this._normalizePopulateInput(input);
+    const populateList = normalizePopulateInput(input, this.query.populate);
     const allowedPopulate =
-      securityConfig.accessLevels?.[this.userRole]?.allowedPopulate || [];
+      this.config.accessLevels?.[this.userRole]?.allowedPopulate || [];
+    const forbiddenFields = this.config.forbiddenFields || [];
 
-    for (const populateItem of populateList) {
-      this._addPopulateStages({
-        populateItem,
-        parentPath: "",
-        parentIsArray: false,
-        schema: this.model.schema,
-        allowedPopulate,
-      });
+    const { stages } = buildPopulateStages({
+      model: this.model,
+      populateList,
+      allowedPopulate,
+      forbiddenFields,
+      logger: this.logger,
+    });
+
+    if (!stages.length) return this;
+
+    // If limitFields() was called before populate(), move its $project/$unset
+    // after populate stages so $lookup can still read localField ObjectIds.
+    const deferredStages = [];
+
+    if (this._unsetForbiddenStageIndex >= 0) {
+      deferredStages.unshift(
+        this.pipeline.splice(this._unsetForbiddenStageIndex, 1)[0],
+      );
+      if (this._projectStageIndex > this._unsetForbiddenStageIndex) {
+        this._projectStageIndex -= 1;
+      }
+      this._unsetForbiddenStageIndex = -1;
+    }
+
+    if (this._projectStageIndex >= 0) {
+      deferredStages.unshift(
+        this.pipeline.splice(this._projectStageIndex, 1)[0],
+      );
+      this._projectStageIndex = -1;
+    }
+
+    this.pipeline.push(...stages);
+
+    for (const stage of deferredStages) {
+      if ("$project" in stage) {
+        this._projectStageIndex = this.pipeline.length;
+      } else if ("$unset" in stage) {
+        this._unsetForbiddenStageIndex = this.pipeline.length;
+      }
+      this.pipeline.push(stage);
     }
 
     return this;
   }
 
+  addStage(stage) {
+    if (stage && typeof stage === "object" && !Array.isArray(stage)) {
+      this.pipeline.push(stage);
+    }
+    return this;
+  }
+
   async execute(options = {}) {
     try {
-      if (options.useCursor) this.useCursor = true;
+      const useCursor = Boolean(options.useCursor || this.useCursor);
+      const maxTimeMS = options.maxTimeMS || 10000;
+      const readConcern = options.readConcern || "majority";
+      const allowDiskUse = Boolean(options.allowDiskUse);
 
       if (options.debug) {
-        logger.info("Pipeline:", this.pipeline);
+        this.logger.info("Pipeline:", this.pipeline);
       }
 
-      if (this.pipeline.length > (securityConfig.maxPipelineStages || 80)) {
+      const maxStages = this.config.maxPipelineStages || 50;
+      if (this.pipeline.length > maxStages) {
         throw new HandleERROR("Too many pipeline stages", 400);
       }
 
       const countPipeline = this._buildCountPipeline();
 
-      const [countResult] = await this.model.aggregate([
-        ...countPipeline,
-        { $count: "total" },
-      ]);
-      const aggregation = this.model
+      const countAgg = this.model
+        .aggregate([...countPipeline, { $count: "total" }])
+        .option({ maxTimeMS });
+
+      const dataAgg = this.model
         .aggregate(this.pipeline)
-        .option({ maxTimeMS: options.maxTimeMS || 10000 });
+        .option({ maxTimeMS });
 
-      let data;
+      if (options.collation) {
+        countAgg.collation(options.collation);
+        dataAgg.collation(options.collation);
+      }
 
-      if (this.useCursor) {
-        const cursor = aggregation.cursor({
+      if (allowDiskUse) {
+        countAgg.allowDiskUse(true);
+        dataAgg.allowDiskUse(true);
+      }
+
+      if (typeof dataAgg.readConcern === "function") {
+        dataAgg.readConcern(readConcern);
+      }
+
+      if (useCursor) {
+        const [countResult] = await countAgg;
+        const total = countResult?.total || 0;
+        const cursor = dataAgg.cursor({
           batchSize: options.batchSize || 100,
         });
 
         return {
           success: true,
-          count: countResult?.total || 0,
+          count: total,
+          ...(this._pagination
+            ? { pagination: this._buildPaginationMeta(total) }
+            : {}),
           cursor,
         };
-      } else {
-        data = await aggregation
-          .allowDiskUse(Boolean(options.allowDiskUse))
-          .readConcern(options.readConcern || "majority");
       }
+
+      const [countResults, data] = await Promise.all([countAgg, dataAgg]);
+      const total = countResults?.[0]?.total || 0;
 
       return {
         success: true,
-        count: countResult?.total || 0,
+        count: total,
+        ...(this._pagination
+          ? { pagination: this._buildPaginationMeta(total) }
+          : {}),
         data,
       };
     } catch (err) {
@@ -242,499 +413,24 @@ export class ApiFeatures {
     }
   }
 
-  _addPopulateStages({
-    populateItem,
-    parentPath = "",
-    parentIsArray = false,
-    schema = null,
-    allowedPopulate = [],
-  }) {
-    if (!populateItem || !populateItem.path) return;
-
-    const path = populateItem.path;
-    const fullPath = parentPath ? `${parentPath}.${path}` : path;
-
-    if (!this._isPopulateAllowed(fullPath, allowedPopulate)) {
-      return;
-    }
-
-    const info = this._getPopulateInfo({
-      schema,
-      path,
-      fullPath,
-      parentPath,
-      parentIsArray,
-      populateItem,
-    });
-
-    if (!parentIsArray) {
-      this.pipeline.push({
-        $lookup: {
-          from: info.collection,
-          localField: info.localField,
-          foreignField: "_id",
-          as: info.as,
-        },
-      });
-
-      if (!info.isArray) {
-        this.pipeline.push({
-          $unwind: {
-            path: `$${info.as}`,
-            preserveNullAndEmptyArrays: true,
-          },
-        });
-      }
-
-      if (populateItem.populate) {
-        const nestedList = this._normalizeNestedPopulate(populateItem.populate);
-
-        for (const nested of nestedList) {
-          this._addPopulateStages({
-            populateItem: nested,
-            parentPath: info.as,
-            parentIsArray: info.isArray,
-            schema: info.refSchema,
-            allowedPopulate,
-          });
-        }
-      }
-
-      if (populateItem.select) {
-        this._applyPopulateSelect({
-          path: info.as,
-          select: populateItem.select,
-          isArray: info.isArray,
-        });
-      }
-
-      return;
-    }
-
-    const tempLookupName = this._makeTempLookupName(fullPath);
-
-    this.pipeline.push({
-      $lookup: {
-        from: info.collection,
-        localField: info.localField,
-        foreignField: "_id",
-        as: tempLookupName,
-      },
-    });
-
-    this.pipeline.push({
-      $set: {
-        [parentPath]: {
-          $map: {
-            input: { $ifNull: [`$${parentPath}`, []] },
-            as: "item",
-            in: {
-              $mergeObjects: [
-                "$$item",
-                {
-                  [path]: {
-                    $cond: [
-                      { $isArray: `$$item.${path}` },
-                      {
-                        $map: {
-                          input: `$$item.${path}`,
-                          as: "refId",
-                          in: {
-                            $first: {
-                              $filter: {
-                                input: `$${tempLookupName}`,
-                                as: "joined",
-                                cond: { $eq: ["$$joined._id", "$$refId"] },
-                              },
-                            },
-                          },
-                        },
-                      },
-                      {
-                        $first: {
-                          $filter: {
-                            input: `$${tempLookupName}`,
-                            as: "joined",
-                            cond: {
-                              $eq: ["$$joined._id", `$$item.${path}`],
-                            },
-                          },
-                        },
-                      },
-                    ]
-                  },
-                },
-              ],
-            },
-          },
-        },
-      },
-    });
-
-    this.pipeline.push({ $unset: tempLookupName });
-
-    if (populateItem.populate) {
-      const nestedList = this._normalizeNestedPopulate(populateItem.populate);
-
-      for (const nested of nestedList) {
-        this._addNestedPopulateInsideArrayItem({
-          arrayPath: parentPath,
-          objectPath: path,
-          populateItem: nested,
-          allowedPopulate,
-          schema: info.refSchema,
-        });
-      }
-    }
-
-    if (populateItem.select) {
-      this._applyNestedObjectSelectInsideArray({
-        arrayPath: parentPath,
-        objectPath: path,
-        select: populateItem.select,
-      });
-    }
-  }
-
-  _addNestedPopulateInsideArrayItem({
-    arrayPath,
-    objectPath,
-    populateItem,
-    allowedPopulate = [],
-    schema = null,
-  }) {
-    if (!populateItem || !populateItem.path) return;
-
-    const childPath = populateItem.path;
-    const fullPath = `${arrayPath}.${objectPath}.${childPath}`;
-
-    if (!this._isPopulateAllowed(fullPath, allowedPopulate)) {
-      return;
-    }
-
-    const info = this._getPopulateInfo({
-      schema,
-      path: childPath,
-      fullPath,
-      parentPath: `${arrayPath}.${objectPath}`,
-      parentIsArray: true,
-      populateItem,
-    });
-
-    const tempLookupName = this._makeTempLookupName(fullPath);
-
-    this.pipeline.push({
-      $lookup: {
-        from: info.collection,
-        localField: `${arrayPath}.${objectPath}.${childPath}`,
-        foreignField: "_id",
-        as: tempLookupName,
-      },
-    });
-
-    this.pipeline.push({
-      $set: {
-        [arrayPath]: {
-          $map: {
-            input: { $ifNull: [`$${arrayPath}`, []] },
-            as: "item",
-            in: {
-              $mergeObjects: [
-                "$$item",
-                {
-                  [objectPath]: {
-                    $cond: [
-                      { $ne: [`$$item.${objectPath}`, null] },
-                      {
-                        $mergeObjects: [
-                          `$$item.${objectPath}`,
-                          {
-                            [childPath]: {
-                              $cond: [
-                                { $isArray: `$$item.${objectPath}.${childPath}` },
-                                {
-                                  $map: {
-                                    input: `$$item.${objectPath}.${childPath}`,
-                                    as: "refId",
-                                    in: {
-                                      $first: {
-                                        $filter: {
-                                          input: `$${tempLookupName}`,
-                                          as: "joined",
-                                          cond: { $eq: ["$$joined._id", "$$refId"] },
-                                        },
-                                      },
-                                    },
-                                  },
-                                },
-                                {
-                                  $first: {
-                                    $filter: {
-                                      input: `$${tempLookupName}`,
-                                      as: "joined",
-                                      cond: {
-                                        $eq: [
-                                          "$$joined._id",
-                                          `$$item.${objectPath}.${childPath}`,
-                                        ],
-                                      },
-                                    },
-                                  },
-                                },
-                              ]
-                            },
-                          },
-                        ],
-                      },
-                      `$$item.${objectPath}`,
-                    ],
-                  },
-                },
-              ],
-            },
-          },
-        },
-      },
-    });
-
-    this.pipeline.push({ $unset: tempLookupName });
-
-    if (populateItem.populate) {
-      const nestedList = this._normalizeNestedPopulate(populateItem.populate);
-
-      for (const nested of nestedList) {
-        this._addNestedPopulateInsideArrayItem({
-          arrayPath,
-          objectPath: `${objectPath}.${childPath}`,
-          populateItem: nested,
-          allowedPopulate,
-          schema: info.refSchema,
-        });
-      }
-    }
-
-    if (populateItem.select) {
-      this._applyNestedObjectSelectInsideArray({
-        arrayPath,
-        objectPath: `${objectPath}.${childPath}`,
-        select: populateItem.select,
-      });
-    }
-  }
-
-  _getPopulateInfo({
-    schema = null,
-    path,
-    fullPath,
-    parentPath = "",
-    parentIsArray = false,
-    populateItem = {},
-  }) {
-    const schemaPath = schema?.path?.(path);
-
-    const isArray =
-      populateItem.isArray === true ||
-      schemaPath?.instance === "Array" ||
-      Array.isArray(schemaPath?.options?.type);
-
-    const refModelName =
-      populateItem.ref ||
-      populateItem.modelName ||
-      schemaPath?.options?.ref ||
-      schemaPath?.caster?.options?.ref ||
-      (Array.isArray(schemaPath?.options?.type)
-        ? schemaPath.options.type[0]?.ref
-        : undefined) ||
-      this._inferModelNameFromPath(path);
-
-    const collection =
-      populateItem.collection ||
-      populateItem.from ||
-      this._resolveCollectionName(refModelName);
-
-    const refSchema = this._resolveRegisteredSchema(refModelName);
+  _buildPaginationMeta(total) {
+    const { page, limit } = this._pagination;
+    const totalPages = Math.ceil(total / limit);
 
     return {
-      path,
-      fullPath,
-      refModelName,
-      collection,
-      refSchema,
-      isArray,
-      localField: parentIsArray ? fullPath : fullPath,
-      as: fullPath,
-      parentPath,
-      parentIsArray,
+      total,
+      page,
+      limit,
+      totalPages,
+      hasNextPage: page < totalPages,
+      hasPrevPage: page > 1,
     };
-  }
-
-  _applyPopulateSelect({ path, select, isArray }) {
-    const forbiddenFields = securityConfig.forbiddenFields || [];
-    const parsed = this._parseSelect(select);
-
-    if (parsed.mode === "exclude") {
-      const excludeFields = new Set([
-        ...forbiddenFields,
-        ...parsed.fields,
-      ]);
-
-      if (excludeFields.size) {
-        this.pipeline.push({
-          $unset: Array.from(excludeFields).map((field) => `${path}.${field}`),
-        });
-      }
-      return;
-    }
-
-    if (!parsed.fields.length) {
-      if (forbiddenFields.length) {
-        this.pipeline.push({
-          $unset: forbiddenFields.map((field) => `${path}.${field}`),
-        });
-      }
-      return;
-    }
-
-    const includeFields = this._ensureIdField(parsed.fields);
-
-    if (isArray) {
-      const selectedObject = {};
-
-      for (const field of includeFields) {
-        selectedObject[field] = `$$item.${field}`;
-      }
-
-      this.pipeline.push({
-        $set: {
-          [path]: {
-            $map: {
-              input: { $ifNull: [`$${path}`, []] },
-              as: "item",
-              in: selectedObject,
-            },
-          },
-        },
-      });
-
-      return;
-    }
-
-    const selectedObject = {};
-
-    for (const field of includeFields) {
-      selectedObject[field] = `$${path}.${field}`;
-    }
-
-    this.pipeline.push({
-      $set: {
-        [path]: {
-          $cond: [{ $ne: [`$${path}`, null] }, selectedObject, `$${path}`],
-        },
-      },
-    });
-  }
-
-  _applyNestedObjectSelectInsideArray({ arrayPath, objectPath, select }) {
-    const forbiddenFields = securityConfig.forbiddenFields || [];
-    const parsed = this._parseSelect(select);
-
-    if (parsed.mode === "exclude") {
-      const excludeFields = new Set([
-        ...forbiddenFields,
-        ...parsed.fields,
-      ]);
-
-      if (excludeFields.size) {
-        this.pipeline.push({
-          $unset: Array.from(excludeFields).map(
-            (field) => `${arrayPath}.${objectPath}.${field}`,
-          ),
-        });
-      }
-      return;
-    }
-
-    if (!parsed.fields.length) {
-      if (forbiddenFields.length) {
-        this.pipeline.push({
-          $unset: forbiddenFields.map(
-            (field) => `${arrayPath}.${objectPath}.${field}`,
-          ),
-        });
-      }
-      return;
-    }
-
-    const includeFields = this._ensureIdField(parsed.fields);
-    const selectedObject = {};
-
-    for (const field of includeFields) {
-      selectedObject[field] = `$$item.${objectPath}.${field}`;
-    }
-
-    this.pipeline.push({
-      $set: {
-        [arrayPath]: {
-          $map: {
-            input: { $ifNull: [`$${arrayPath}`, []] },
-            as: "item",
-            in: {
-              $mergeObjects: [
-                "$$item",
-                {
-                  [objectPath]: {
-                    $cond: [
-                      { $ne: [`$$item.${objectPath}`, null] },
-                      selectedObject,
-                      `$$item.${objectPath}`,
-                    ],
-                  },
-                },
-              ],
-            },
-          },
-        },
-      },
-    });
-  }
-
-  _parseSelect(select = "") {
-    const fields = String(select)
-      .split(/\s+/)
-      .map((field) => field.trim())
-      .filter(Boolean)
-      .filter((field) => {
-        const cleanField = field.replace(/^-/, "");
-        if (this._isForbiddenField(cleanField)) {
-          logger.warn(`Attempt to select forbidden field in populate: ${cleanField}`);
-          return false;
-        }
-        return true;
-      });
-
-    const hasInclude = fields.some((field) => !field.startsWith("-"));
-    const hasExclude = fields.some((field) => field.startsWith("-"));
-
-    if (hasInclude && hasExclude) {
-      throw new HandleERROR(
-        "Cannot mix include and exclude in populate select",
-        400,
-      );
-    }
-
-    return {
-      mode: hasExclude ? "exclude" : "include",
-      fields: fields.map((field) => field.replace(/^-/, "")),
-    };
-  }
-
-  _ensureIdField(fields = []) {
-    return fields.includes("_id") ? fields : ["_id", ...fields];
   }
 
   _sanitization() {
     for (const key of Object.keys(this.query)) {
       if (
+        isPrototypePollutionKey(key) ||
         key.startsWith("$") ||
         ["$where", "$accumulator", "$function"].includes(key)
       ) {
@@ -743,7 +439,11 @@ export class ApiFeatures {
     }
 
     ["page", "limit"].forEach((field) => {
-      if (this.query[field] && !/^[0-9]+$/.test(String(this.query[field]))) {
+      if (
+        this.query[field] !== undefined &&
+        this.query[field] !== "" &&
+        !/^[0-9]+$/.test(String(this.query[field]))
+      ) {
         throw new HandleERROR(`Invalid ${field}`, 400);
       }
     });
@@ -751,28 +451,47 @@ export class ApiFeatures {
 
   _parseQueryFilters() {
     const obj = { ...this.query };
-    RESERVED_QUERY_KEYS.forEach((key) => delete obj[key]);
+    for (const key of RESERVED_QUERY_KEYS) {
+      delete obj[key];
+    }
 
     const out = {};
+    const allowedOperators = this.config.allowedOperators || [];
+    const maxRegexLength = this.config.maxRegexLength || 100;
 
-    const parseValue = (val) => {
+    const parseValue = (val, operator = "") => {
+      if (operator === "$regex") {
+        return validateSafeRegex(val, maxRegexLength);
+      }
+
       if (typeof val === "string" && val.includes(",")) {
         return val.split(",").map((v) => v.trim());
       }
+
+      if (ARRAY_OPERATORS.has(operator) && !Array.isArray(val)) {
+        return [val];
+      }
+
       return val;
     };
 
     for (const [rawKey, rawVal] of Object.entries(obj)) {
+      if (isPrototypePollutionKey(rawKey)) continue;
+
       const bracketMatch = rawKey.match(/^(.+)\[\$?(\w+)\]$/);
 
       if (bracketMatch) {
         const [, field, op] = bracketMatch;
         const cleanOp = op.replace(/^\$/, "");
 
-        if (securityConfig.allowedOperators?.includes(cleanOp)) {
+        if (
+          !isPrototypePollutionKey(field) &&
+          allowedOperators.includes(cleanOp)
+        ) {
+          const mongoOp = `$${cleanOp}`;
           out[field] = {
             ...(out[field] || {}),
-            [`$${cleanOp}`]: parseValue(rawVal),
+            [mongoOp]: parseValue(rawVal, mongoOp),
           };
         }
 
@@ -780,14 +499,23 @@ export class ApiFeatures {
       }
 
       if (rawVal && typeof rawVal === "object" && !Array.isArray(rawVal)) {
-        out[rawKey] = out[rawKey] || {};
+        const nestedObj = {};
 
         for (const [op, val] of Object.entries(rawVal)) {
+          if (isPrototypePollutionKey(op)) continue;
           const cleanOp = op.replace(/^\$/, "");
 
-          if (securityConfig.allowedOperators?.includes(cleanOp)) {
-            out[rawKey][`$${cleanOp}`] = parseValue(val);
+          if (allowedOperators.includes(cleanOp)) {
+            const mongoOp = `$${cleanOp}`;
+            nestedObj[mongoOp] = parseValue(val, mongoOp);
           }
+        }
+
+        if (Object.keys(nestedObj).length) {
+          out[rawKey] = {
+            ...(out[rawKey] || {}),
+            ...nestedObj,
+          };
         }
 
         continue;
@@ -805,67 +533,52 @@ export class ApiFeatures {
   }
 
   _sanitizeFilters(filters = {}) {
-    const sanitizeNode = (node, key = "", parentKey = "") => {
-      if (node instanceof this.model.base.Types.ObjectId) {
+    const ObjectId = this.model?.base?.Types?.ObjectId || null;
+    const schema = this.model?.schema || null;
+
+    const sanitizeNode = (node, key = "", fieldPath = "") => {
+      if (
+        (ObjectId && node instanceof ObjectId) ||
+        node instanceof Date ||
+        node instanceof RegExp
+      ) {
         return node;
       }
 
-      if (node === null || node === "null") return null;
-      if (node === "true") return true;
-      if (node === "false") return false;
-
       if (Array.isArray(node)) {
-        return node.map((item) => sanitizeNode(item, key, parentKey));
+        return node.map((item) => sanitizeNode(item, key, fieldPath));
       }
 
       if (node && typeof node === "object") {
         const result = {};
 
         for (const [childKey, childVal] of Object.entries(node)) {
-          result[childKey] = sanitizeNode(childVal, childKey, key);
+          if (isPrototypePollutionKey(childKey)) continue;
+
+          const nextFieldPath = childKey.startsWith("$")
+            ? fieldPath
+            : childKey;
+
+          result[childKey] = sanitizeNode(childVal, childKey, nextFieldPath);
         }
 
         return result;
       }
-      const ObjectId = this.model.base.Types.ObjectId;
 
-      if (typeof node === "string") {
-        if (
-          this.#isStrictObjectId(node) &&
-          this._shouldConvertToObjectId(key)
-        ) {
-          return new ObjectId(node);
-        }
-
-        if (/^[0-9]+(\.[0-9]+)?$/.test(node)) {
-          return node.length > 1 && node.startsWith("0") && !node.includes(".")
-            ? node
-            : parseFloat(node);
-        }
-      }
-
-      return node;
+      return castScalarValue(node, {
+        fieldPath,
+        key,
+        schema,
+        ObjectId,
+      });
     };
 
     return sanitizeNode(filters);
   }
 
-  _shouldConvertToObjectId(key = "") {
-    const cleanKey = String(key).replace(/^\$/, "").toLowerCase();
-
-    return (
-      cleanKey === "_id" ||
-      cleanKey === "id" ||
-      cleanKey.endsWith("id") ||
-      cleanKey.endsWith("ids") ||
-      cleanKey === "eq" ||
-      cleanKey === "ne" ||
-      cleanKey === "in" ||
-      cleanKey === "nin"
-    );
-  }
-
   _normalizeLogicalOperators(filters = {}) {
+    const ObjectId = this.model?.base?.Types?.ObjectId || null;
+
     if (Array.isArray(filters)) {
       return filters.map((item) => this._normalizeLogicalOperators(item));
     }
@@ -873,8 +586,9 @@ export class ApiFeatures {
     if (
       !filters ||
       typeof filters !== "object" ||
-      filters instanceof this.model.base.Types.ObjectId ||
-      filters instanceof Date
+      (ObjectId && filters instanceof ObjectId) ||
+      filters instanceof Date ||
+      filters instanceof RegExp
     ) {
       return filters;
     }
@@ -882,6 +596,8 @@ export class ApiFeatures {
     const out = {};
 
     for (const [key, value] of Object.entries(filters)) {
+      if (isPrototypePollutionKey(key)) continue;
+
       const normalizedKey =
         key === "and"
           ? "$and"
@@ -898,17 +614,24 @@ export class ApiFeatures {
   }
 
   _deepMergeFilters(a = {}, b = {}) {
+    const ObjectId = this.model?.base?.Types?.ObjectId || null;
     const out = { ...a };
 
+    const isPlainObj = (v) =>
+      Boolean(v) &&
+      typeof v === "object" &&
+      !Array.isArray(v) &&
+      !(ObjectId && v instanceof ObjectId) &&
+      !(v instanceof Date) &&
+      !(v instanceof RegExp);
+
     for (const [key, value] of Object.entries(b)) {
+      if (isPrototypePollutionKey(key)) continue;
+
       if (
-        value &&
-        typeof value === "object" &&
-        !Array.isArray(value) &&
-        out[key] &&
-        typeof out[key] === "object" &&
-        !Array.isArray(out[key]) &&
-        !LOGICAL_OPERATORS.includes(key)
+        isPlainObj(value) &&
+        isPlainObj(out[key]) &&
+        !LOGICAL_OPERATORS.has(key)
       ) {
         out[key] = this._deepMergeFilters(out[key], value);
       } else {
@@ -920,10 +643,14 @@ export class ApiFeatures {
   }
 
   _applySecurityFilters(filters = {}) {
+    const ObjectId = this.model?.base?.Types?.ObjectId || null;
+    const forbiddenFields = this.config.forbiddenFields || [];
+
     const cleanNode = (node) => {
       if (
-        node instanceof this.model.base.Types.ObjectId ||
-        node instanceof Date
+        (ObjectId && node instanceof ObjectId) ||
+        node instanceof Date ||
+        node instanceof RegExp
       ) {
         return node;
       }
@@ -939,7 +666,12 @@ export class ApiFeatures {
       const result = {};
 
       for (const [key, value] of Object.entries(node)) {
-        if (this._isForbiddenField(key)) continue;
+        if (
+          isPrototypePollutionKey(key) ||
+          isForbiddenField(key, forbiddenFields)
+        ) {
+          continue;
+        }
 
         result[key] = cleanNode(value);
       }
@@ -948,241 +680,6 @@ export class ApiFeatures {
     };
 
     return cleanNode(filters);
-  }
-  _normalizePopulateInput(input = "") {
-    const raw = [];
-
-    if (input) {
-      if (Array.isArray(input)) raw.push(...input);
-      else raw.push(input);
-    }
-
-    if (this.query.populate) {
-      raw.push(...String(this.query.populate).split(","));
-    }
-
-    const normalized = [];
-
-    const normalizeOne = (item) => {
-      if (!item) return;
-
-      if (typeof item === "string") {
-        const trimmed = item.trim();
-        if (!trimmed) return;
-
-        if (trimmed.includes(".")) {
-          normalized.push(this._dotPathToPopulate(trimmed));
-        } else {
-          normalized.push({ path: trimmed });
-        }
-
-        return;
-      }
-
-      if (Array.isArray(item)) {
-        item.forEach(normalizeOne);
-        return;
-      }
-
-      if (item && typeof item === "object" && item.path) {
-        normalized.push(this._normalizePopulateObject(item));
-      }
-    };
-
-    raw.forEach(normalizeOne);
-
-    return this._dedupePopulate(normalized);
-  }
-
-  _normalizePopulateObject(item) {
-    const normalized = { ...item };
-
-    if (typeof normalized.path === "string") {
-      normalized.path = normalized.path.trim();
-    }
-
-    if (typeof normalized.select === "string") {
-      normalized.select = normalized.select.trim();
-    }
-
-    if (normalized.populate) {
-      normalized.populate = this._normalizeNestedPopulate(normalized.populate);
-    }
-
-    return normalized;
-  }
-
-  _normalizeNestedPopulate(input) {
-    if (!input) return [];
-
-    if (typeof input === "string") {
-      return this._normalizePopulateInput(input);
-    }
-
-    if (Array.isArray(input)) {
-      return input
-        .flatMap((item) => {
-          if (typeof item === "string")
-            return this._normalizePopulateInput(item);
-
-          if (item && typeof item === "object" && item.path) {
-            return [this._normalizePopulateObject(item)];
-          }
-
-          return [];
-        })
-        .filter(Boolean);
-    }
-
-    if (typeof input === "object" && input.path) {
-      return [this._normalizePopulateObject(input)];
-    }
-
-    return [];
-  }
-
-  _dotPathToPopulate(path) {
-    const parts = path
-      .split(".")
-      .map((part) => part.trim())
-      .filter(Boolean);
-
-    const root = { path: parts[0] };
-    let current = root;
-
-    for (const part of parts.slice(1)) {
-      current.populate = { path: part };
-      current = current.populate;
-    }
-
-    return root;
-  }
-
-  _dedupePopulate(items) {
-    const map = new Map();
-
-    for (const item of items) {
-      if (!item?.path) continue;
-
-      if (!map.has(item.path)) {
-        map.set(item.path, item);
-        continue;
-      }
-
-      const existing = map.get(item.path);
-      map.set(item.path, this._mergePopulateOptions(existing, item));
-    }
-
-    return [...map.values()];
-  }
-
-  _mergePopulateOptions(a, b) {
-    const merged = { ...a, ...b };
-
-    if (a.populate || b.populate) {
-      const aList = Array.isArray(a.populate)
-        ? a.populate
-        : a.populate
-          ? [a.populate]
-          : [];
-
-      const bList = Array.isArray(b.populate)
-        ? b.populate
-        : b.populate
-          ? [b.populate]
-          : [];
-
-      merged.populate = this._dedupePopulate([...aList, ...bList]);
-    }
-
-    return merged;
-  }
-
-  _isPopulateAllowed(path, allowedPopulate = []) {
-    return (
-      allowedPopulate.includes("*") ||
-      allowedPopulate.includes(path) ||
-      allowedPopulate.includes(path.split(".")[0])
-    );
-  }
-
-  _resolveCollectionName(refModelName = "") {
-    return pluralize(String(refModelName).toLowerCase());
-  }
-
-  _toPascalCase(str = "") {
-  return str
-    .replace(/[_\-\s]+/g, " ")
-    .split(" ")
-    .filter(Boolean)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join("");
-}
-
- _resolveRegisteredSchema(refModelName = "") {
-  const connection = this.model?.db;
-
-  if (!connection) {
-    throw new Error("Mongoose connection not found from current model");
-  }
-
-  const singular = pluralize.singular(refModelName);
-
-  const candidates = [
-    refModelName,
-    singular,
-    this._toPascalCase(refModelName),
-    this._toPascalCase(singular),
-  ];
-
-  let registeredModel = null;
-
-  for (const name of candidates) {
-    if (connection.models?.[name]) {
-      registeredModel = connection.models[name];
-      break;
-    }
-  }
-
-  if (!registeredModel) {
-    registeredModel =
-      Object.values(connection.models || {}).find(
-        (m) =>
-          m.modelName?.toLowerCase() === refModelName.toLowerCase() ||
-          m.modelName?.toLowerCase() === singular.toLowerCase()
-      ) || null;
-  }
-
-  if (!registeredModel) {
-    throw new Error(
-      `Model "${refModelName}" not found in current connection`
-    );
-  }
-
-  return registeredModel.schema;
-}
-
-
-  _inferModelNameFromPath(path = "") {
-    let clean = String(path).split(".").pop();
-
-    clean = clean.replace(/Ids$/i, "");
-    clean = clean.replace(/Id$/i, "");
-    clean = pluralize.singular(clean);
-
-    return clean
-      .split(/[_-\s]+/)
-      .filter(Boolean)
-      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-      .join("");
-  }
-
-  _makeTempLookupName(path = "") {
-    return `__vanta_lookup_${String(path).replace(/[^a-zA-Z0-9]/g, "_")}`;
-  }
-
-  _isForbiddenField(field) {
-    return (securityConfig.forbiddenFields || []).includes(field);
   }
 
   _buildCountPipeline() {
@@ -1200,22 +697,8 @@ export class ApiFeatures {
     });
   }
 
-  _escapeRegex(value) {
-    return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  }
-
-  #isStrictObjectId(id) {
-    const ObjectId = this.model.base.Types.ObjectId;
-
-    return (
-      typeof id === "string" &&
-      this.model.base.Types.ObjectId.isValid(id) &&
-      new ObjectId(id).toString() === id
-    );
-  }
-
   _handleError(err) {
-    logger.error(`[ApiFeatures] ${err.message}`, { stack: err.stack });
+    this.logger.error(`[ApiFeatures] ${err.message}`, { stack: err.stack });
     throw err;
   }
 }

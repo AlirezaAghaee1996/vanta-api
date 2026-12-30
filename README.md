@@ -1,23 +1,52 @@
-# Vanta API (vanta-api) 🚀
+# Vanta API (`vanta-api`) v2.0.0 🚀
 
-Advanced API features and security configuration for Node.js & MongoDB/Mongoose. 
-(ویژگی‌های پیشرفته API و پیکربندی امنیتی برای Node.js و MongoDB)
+Advanced, security-first MongoDB/Mongoose Aggregation query builder and Express utilities for Node.js APIs.
 
-[English Documentation](#english-documentation) | [مستندات فارسی](#persian-documentation)
+(ساختار پیشرفته و امن تبدیل کوئری‌های HTTP به MongoDB Aggregation Pipeline به همراه ابزارهای مدیریت خطای Express برای Node.js و Mongoose)
+
+[🇬🇧 English Documentation](#english-documentation) | [🇮🇷 مستندات فارسی](#persian-documentation)
 
 ---
 
 <h2 id="english-documentation">🇬🇧 English Documentation</h2>
 
+### Table of Contents
+1. [Installation](#-installation)
+2. [Quick Start](#-quick-start)
+3. [Constructor & Options](#%EF%B8%8F-constructor--options)
+4. [Complete Method Reference](#%EF%B8%8F-complete-method-reference)
+   - [`filter()`](#1-filter)
+   - [`addManualFilters(filters)`](#2-addmanualfiltersfilters)
+   - [`search(fields)`](#3-searchfields)
+   - [`sort()`](#4-sort)
+   - [`limitFields(input)`](#5-limitfieldsinput)
+   - [`paginate()`](#6-paginate)
+   - [`populate(input)`](#7-populateinput)
+   - [`addStage(stage)`](#8-addstagestage)
+   - [`execute(options)`](#9-executeoptions)
+5. [Security Configuration (`security-config.js` & `ApiFeatures.configure`)](#%EF%B8%8F-security-configuration)
+6. [Built-in Security Guarantees](#-built-in-security-guarantees)
+7. [Express Helpers (`catchAsync`, `HandleERROR`, `catchError`)](#-express-helpers)
+8. [Full Production Example](#-full-production-example)
+9. [Migrating from v1.x to v2.0.0](#-migrating-from-v1x-to-v200)
+
+---
+
 ### 📦 Installation
+
 ```bash
 npm install vanta-api
 ```
-*Note: A default `security-config.js` file will be automatically generated in your project root upon installation.*
 
-### 🚀 Getting Started
+**Requirements:**
+- Node.js (ESM `"type": "module"` project)
+- Peer dependency: `mongoose` `^7 || ^8 || ^9`
 
-Vanta API operates by converting standard HTTP queries into powerful MongoDB Aggregation pipelines, taking care of security, type-casting, and deep relations.
+Upon installation, a `postinstall` script automatically creates a `security-config.js` file in your project root (if it does not already exist). You can customize that file, or configure security programmatically via `ApiFeatures.configure(...)` or per instance.
+
+---
+
+### 🚀 Quick Start
 
 ```javascript
 import express from 'express';
@@ -26,157 +55,472 @@ import User from './models/User.js';
 
 const app = express();
 
-app.get('/users', catchAsync(async (req, res, next) => {
-  // 1. Initialize ApiFeatures with your Mongoose Model, the req.query, and the user's role
-  const features = new ApiFeatures(User, req.query, 'admin')
+app.get('/users', catchAsync(async (req, res) => {
+  const features = new ApiFeatures(User, req.query, req.user?.role || 'guest')
     .filter()
+    .addManualFilters({ isDeleted: false })
     .search(['name', 'email', 'bio'])
     .sort()
-    .limitFields()
+    .paginate()
     .populate('role,profile')
-    .paginate();
+    .limitFields('-__v');
 
-  // 2. Execute the aggregation pipeline
   const result = await features.execute();
 
   res.status(200).json({
     success: true,
     count: result.count,
-    data: result.data // Will be result.cursor if options.useCursor = true
+    pagination: result.pagination,
+    data: result.data,
   });
 }));
 
-app.use(catchError); // Global Error Handler
-```
-
-### 🛠️ API Features & Methods
-
-#### 1. `filter()`
-Filters documents based on the URL query string. Automatically handles Mongoose operators (`$eq`, `$gt`, `$in`, etc.) and casts values to `Numbers` or `ObjectIds` appropriately.
-
-**URL Examples:**
-- `GET /users?status=active` (Exact match)
-- `GET /users?age[gte]=18&age[lt]=30` (Age >= 18 and Age < 30)
-- `GET /users?categoryIds=id1,id2` (Matches documents where category is id1 OR id2 - `$in`)
-
-**Code:**
-```javascript
-features.filter();
-```
-
-#### 2. `search(fields)`
-Performs a case-insensitive Regex search across the specified fields when the `q` parameter is present in the URL.
-
-**URL Example:**
-- `GET /users?q=john`
-
-**Code:**
-```javascript
-features.search(['firstName', 'lastName', 'email']);
-```
-
-#### 3. `sort()`
-Sorts the documents based on the `sort` query parameter. Use a minus `-` prefix for descending order. Supports sorting on nested fields.
-
-**URL Examples:**
-- `GET /users?sort=createdAt` (Ascending)
-- `GET /users?sort=-price,rating` (Descending price, ascending rating)
-
-**Code:**
-```javascript
-features.sort();
-```
-
-#### 4. `limitFields()`
-Selects or excludes specific fields to be returned in the response (Projection). It strictly respects `forbiddenFields` from your security config (e.g., passwords are never returned).
-
-**URL Examples:**
-- `GET /users?fields=name,email` (Only return name and email)
-- `GET /users?fields=-phone,-address` (Return everything EXCEPT phone and address)
-
-**Code:**
-```javascript
-features.limitFields();
-```
-
-#### 5. `paginate()`
-Paginates the results using `page` and `limit` query parameters. Limits are bounded by the `maxLimit` defined in the security configuration for the current user role.
-
-**URL Example:**
-- `GET /users?page=2&limit=20`
-
-**Code:**
-```javascript
-features.paginate();
-```
-
-#### 6. `populate(input)`
-Simulates Mongoose's `.populate()` inside the aggregation pipeline. Supports deep nesting and specific field selection for related documents. Arrays and Objects are correctly populated.
-
-**URL Example:**
-- `GET /users?populate=comments,profile`
-
-**Code:**
-```javascript
-// You can populate from the URL or hardcode it in the backend:
-features.populate([
-  { path: 'author', select: 'name avatar' },
-  { path: 'comments', populate: { path: 'likes' } }
-]);
-```
-
-#### 7. `addManualFilters(filters)`
-Allows you to forcefully inject backend-side filters that the client cannot override.
-
-**Code:**
-```javascript
-features.addManualFilters({ 
-  isDeleted: false,
-  tenantId: req.user.tenantId
-});
-```
-
-#### 8. `execute(options)`
-Runs the aggregation pipeline and fetches the total document count.
-Supports standard execution or optimized cursors for massive datasets.
-
-**Code:**
-```javascript
-const result = await features.execute({
-  useCursor: false, // Set to true to return a MongoDB cursor instead of an array
-  batchSize: 100,
-  allowDiskUse: true
-});
-// result.data contains the documents
-// result.count contains the total number of matched documents
-```
-
-### ⚙️ Security Configuration (`security-config.js`)
-At the root of your project, you can configure roles, forbidden fields, and pipeline limits:
-```javascript
-export const securityConfig = {
-  forbiddenFields: ["password", "resetToken"],
-  accessLevels: {
-    guest: { maxLimit: 20, allowedPopulate: ["category"] },
-    user: { maxLimit: 50, allowedPopulate: ["*"] },
-    admin: { maxLimit: 1000, allowedPopulate: ["*"] },
-  }
-};
+app.use(catchError);
 ```
 
 ---
 
+### ⚙️ Constructor & Options
+
+```javascript
+// Signature 1: Pass user role as a string
+new ApiFeatures(Model, req.query, 'admin');
+
+// Signature 2: Pass an options object (v2.0.0+)
+new ApiFeatures(Model, req.query, {
+  role: 'admin',
+  config: {
+    forbiddenFields: ['password', 'secretKey'],
+    accessLevels: {
+      admin: { maxLimit: 200, allowedPopulate: ['*'] },
+    },
+  },
+  logger: customLogger, // Any object with { info, warn, error }
+});
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `model` | `Mongoose.Model` | Required | The Mongoose model to run the aggregation pipeline on. |
+| `query` | `Object` | `{}` | Typically `req.query` from Express. Cloned internally without mutating the original object. |
+| `roleOrOptions` | `string \| Object` | `'guest'` | Either a role string (must exist in `accessLevels`, otherwise falls back to `'guest'`) or an options object `{ role, config, logger }`. |
+
+**Reserved query keys** (automatically excluded from `filter()`): `page`, `limit`, `sort`, `fields`, `populate`, `q`.
+
+---
+
+### 🛠️ Complete Method Reference
+
+All builder methods return `this` and can be chained freely.
+
+#### 1. `filter()`
+Converts URL query parameters into a safe MongoDB `$match` stage.
+
+**Supported Query Formats:**
+- **Exact match:** `GET /users?status=active` -> `{ status: 'active' }`
+- **Bracket operators:** `GET /users?age[gte]=18&age[lt]=30` -> `{ age: { $gte: 18, $lt: 30 } }`
+- **Nested query objects (Express `qs` parser):** `req.query = { age: { gte: '18', lt: '30' } }` -> `{ age: { $gte: 18, $lt: 30 } }`
+- **Comma-separated values (`$in`):** `GET /users?status=active,pending` -> `{ status: { $in: ['active', 'pending'] } }`
+- **Single-value `$in` / `$nin`:** `GET /users?status[in]=active` -> `{ status: { $in: ['active'] } }` (automatically wrapped in an array so MongoDB never throws `$in needs an array`)
+- **Regex operator (ReDoS-protected):** `GET /users?name[regex]=^ali` -> `{ name: { $regex: '^ali' } }`
+- **Existence & array size:** `GET /users?deletedAt[exists]=false&tags[size]=3`
+- **Booleans & null:** `GET /users?active=true&deletedAt=null` -> `{ active: true, deletedAt: null }`
+
+**Schema-Aware Type Casting (v2.0.0):**
+`filter()` inspects your Mongoose schema (`model.schema.path(...)`) to cast values accurately:
+- `ObjectId` fields: strict 24-hex strings are cast to `Types.ObjectId` (even for fields not ending in `Id`, such as `author` or `role`).
+- `String` fields: numeric strings like zip codes (`"12345"`) or SKUs stay `String` and are NOT converted to numbers.
+- `Number` fields: numeric strings are cast to `Number`.
+- `Boolean` fields: `"true"` / `"false"` are cast to `Boolean`.
+- `Date` fields: valid date/ISO strings are cast to `Date`.
+- Unknown/dynamic fields: falls back safely, preserving leading-zero strings (e.g., phone numbers `"09123456789"`) and >15-digit numeric IDs as strings to avoid floating-point precision loss.
+
+---
+
+#### 2. `addManualFilters(filters)`
+Injects trusted backend-side filters that clients **cannot override** via URL query parameters.
+
+- Works whether called **before or after** `filter()`.
+- Preserves native `Date`, `RegExp`, and `ObjectId` instances.
+- Normalizes logical shorthand keys (`and` -> `$and`, `or` -> `$or`, `nor` -> `$nor`).
+- Trusted backend filters are **not** stripped by `forbiddenFields` (so your server can filter by internal fields like `resetToken` if needed, while client queries remain strictly blocked).
+
+```javascript
+features
+  .filter()
+  .addManualFilters({
+    isDeleted: false,
+    tenantId: req.user.tenantId,
+    createdAt: { $gte: new Date('2026-01-01') },
+    or: [{ visibility: 'public' }, { owner: req.user._id }],
+  });
+```
+
+---
+
+#### 3. `search(fields)`
+Performs a case-insensitive `$regex` search across the given fields when `req.query.q` is present.
+
+- Automatically escapes all regex special characters (`.*+?^${}()|[\]\\`) to prevent regex injection.
+- Automatically skips any field matching `forbiddenFields` (including nested paths).
+
+```javascript
+// GET /users?q=john.doe
+features.search(['firstName', 'lastName', 'email']);
+// Pushes: { $match: { $or: [ { firstName: { $regex: 'john\\.doe', $options: 'i' } }, ... ] } }
+```
+
+---
+
+#### 4. `sort()`
+Builds a `$sort` stage from `req.query.sort`.
+
+- Prefix with `-` for descending (`-1`), omit or `+` for ascending (`1`).
+- Supports multiple comma-separated fields and nested dotted paths (`profile.score`).
+- Validates top-level fields against `model.schema.paths`.
+- **Security:** Blocks sorting on any field in `forbiddenFields` (including nested paths like `author.password`).
+
+```javascript
+// GET /users?sort=-createdAt,name
+features.sort();
+// Pushes: { $sort: { createdAt: -1, name: 1 } }
+```
+
+---
+
+#### 5. `limitFields(input)`
+Controls output projection (`$project`) and guarantees `forbiddenFields` are removed (`$unset`).
+
+- **Client inclusion:** `GET /users?fields=name,email` -> returns only `_id`, `name`, `email`.
+- **Client exclusion:** `GET /users?fields=-phone,-address` -> returns everything except `phone`, `address`, and `forbiddenFields`.
+- **Combining developer defaults with client query (v2.0.0):**
+  - `features.limitFields('-__v')` + `GET /users?fields=name,email` works cleanly without throwing a mix error!
+  - If the client itself mixes include and exclude (`?fields=name,-email`), throws `HandleERROR("Cannot mix include and exclude fields", 400)`.
+- **Safe with `populate()`:** Even if `limitFields()` is called before `populate()`, Vanta API defers `$project`/`$unset` after `$lookup` so referenced ObjectIds are never dropped prematurely.
+
+---
+
+#### 6. `paginate()`
+Adds `$skip` and `$limit` stages from `req.query.page` and `req.query.limit`.
+
+- Defaults: `page = 1`, `limit = 10`.
+- Enforces `limit <= accessLevels[userRole].maxLimit` (default fallback `100`).
+- Rejects non-numeric `page` or `limit` values with `HandleERROR("Invalid page", 400)`.
+- When `paginate()` is called, `execute()` automatically includes a `pagination` metadata object in its response:
+
+```javascript
+{
+  total: 125,
+  page: 2,
+  limit: 20,
+  totalPages: 7,
+  hasNextPage: true,
+  hasPrevPage: true
+}
+```
+
+---
+
+#### 7. `populate(input)`
+Performs Mongoose-like population inside the aggregation pipeline using `$lookup`, `$unwind`, and `$map`/`$mergeObjects`.
+
+**Supported Input Formats:**
+```javascript
+// 1. Comma-separated string
+features.populate('role,profile');
+
+// 2. Dot-notation for nested relations
+features.populate('comments.author.role');
+
+// 3. Mongoose-style objects & arrays (with select, nested populate, custom ref/collection)
+features.populate([
+  { path: 'role', select: 'title permissions' },
+  { path: 'profile', select: '-internalNotes' },
+  {
+    path: 'comments',
+    select: 'text createdAt author',
+    populate: {
+      path: 'author',
+      select: 'name avatar role',
+      populate: { path: 'role', select: 'title' },
+    },
+  },
+]);
+
+// 4. Explicit ref / collection override (optional)
+features.populate({
+  path: 'assignee',
+  ref: 'User',
+  collection: 'app_users',
+  isArray: false,
+  select: 'name email',
+});
+```
+
+**Also reads `req.query.populate`:** e.g. `GET /users?populate=role,comments.author` (merged and deduplicated with programmatic `populate(input)`).
+
+**Key v2.0.0 Behavior:**
+- Resolves real MongoDB collection names via `registeredModel.collection.name`.
+- **Always strips `forbiddenFields`** (e.g., `password`) from every populated document at every nesting level, **even when `select` is omitted**.
+- Respects `accessLevels[userRole].allowedPopulate` (`["*"]`, exact path, or top-level path).
+- Handles 3+ levels of nesting inside arrays cleanly without invalid dotted keys in `$mergeObjects`, and omits `null` dangling references inside populated arrays.
+- Throws `HandleERROR(..., 400)` if a requested model does not exist in the Mongoose connection.
+
+---
+
+#### 8. `addStage(stage)`
+Appends any custom MongoDB aggregation stage directly to the pipeline.
+
+```javascript
+features.addStage({
+  $addFields: {
+    fullName: { $concat: ['$firstName', ' ', '$lastName'] },
+  },
+});
+```
+
+---
+
+#### 9. `execute(options)`
+Runs the count pipeline and data pipeline **in parallel** (`Promise.all`) and returns the final result.
+
+```javascript
+const result = await features.execute({
+  useCursor: false,       // true -> returns MongoDB cursor instead of data array
+  batchSize: 100,         // cursor batch size (when useCursor: true)
+  allowDiskUse: false,    // allow MongoDB disk spilling for large sorts/aggregations
+  maxTimeMS: 10000,       // timeout in ms applied to BOTH count and data pipelines
+  readConcern: 'majority',// MongoDB read concern
+  collation: { locale: 'en', strength: 2 }, // optional collation for sorting/filtering
+  debug: false,           // true -> logs generated pipeline via logger.info
+});
+```
+
+**Return Value (`useCursor: false`):**
+```javascript
+{
+  success: true,
+  count: 42,
+  pagination: { // included when .paginate() was called
+    total: 42,
+    page: 1,
+    limit: 10,
+    totalPages: 5,
+    hasNextPage: true,
+    hasPrevPage: false,
+  },
+  data: [ /* matched documents */ ],
+}
+```
+
+**Return Value (`useCursor: true`):**
+```javascript
+{
+  success: true,
+  count: 42,
+  pagination: { /* ... */ },
+  cursor: AggregationCursor, // async iterable: for await (const doc of result.cursor) { ... }
+}
+```
+
+---
+
+### 🛡️ Security Configuration
+
+#### Option A: `security-config.js` in Project Root (Auto-loaded)
+```javascript
+export const securityConfig = {
+  // MongoDB operators allowed from client URL queries
+  allowedOperators: [
+    'eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'nin', 'regex', 'exists', 'size', 'or', 'and'
+  ],
+
+  // Fields blocked from filter, sort, search, limitFields, and ALL populated docs
+  forbiddenFields: ['password', 'resetToken', 'refreshToken'],
+
+  // Maximum allowed character length for client $regex queries
+  maxRegexLength: 100,
+
+  // Maximum allowed stages in the final aggregation pipeline
+  maxPipelineStages: 50,
+
+  // Per-role pagination and populate permissions
+  accessLevels: {
+    guest: { maxLimit: 20, allowedPopulate: [] },
+    user: { maxLimit: 50, allowedPopulate: ['category', 'author'] },
+    admin: { maxLimit: 1000, allowedPopulate: ['*'] },
+    superAdmin: { maxLimit: 1000, allowedPopulate: ['*'] },
+  },
+};
+```
+
+#### Option B: Programmatic Global Configuration (`ApiFeatures.configure`)
+```javascript
+import ApiFeatures from 'vanta-api';
+
+ApiFeatures.configure({
+  forbiddenFields: ['password', 'twoFactorSecret'],
+  maxPipelineStages: 60,
+  accessLevels: {
+    guest: { maxLimit: 25, allowedPopulate: ['category'] },
+  },
+});
+```
+
+#### Option C: Per-Instance Override
+```javascript
+const features = new ApiFeatures(Product, req.query, {
+  role: req.user?.role || 'guest',
+  config: {
+    accessLevels: {
+      guest: { maxLimit: 10, allowedPopulate: ['brand'] },
+    },
+  },
+});
+```
+
+---
+
+### 🔒 Built-in Security Guarantees
+
+1. **NoSQL Injection Prevention:** Top-level `$` keys (`$where`, `$accumulator`, `$function`) are stripped; only operators listed in `allowedOperators` are accepted.
+2. **Prototype Pollution Protection:** `__proto__`, `constructor`, and `prototype` keys are ignored across all query parsers and object mergers.
+3. **Nested Forbidden Field Protection:** If `'password'` is in `forbiddenFields`, then `password`, `user.password`, `author.password`, and `comments.author.password` are all blocked in `filter()`, `sort()`, `search()`, `limitFields()`, and automatically unset in `populate()`.
+4. **ReDoS Protection:** Client `$regex` filters enforce `maxRegexLength`, validate regex syntax, and reject catastrophic nested quantifiers (such as `(a+)+`). `search()` escapes all regex metacharacters.
+5. **Pipeline DoS Protection:** Enforces `maxPipelineStages` and `maxTimeMS` on both count and data queries.
+6. **Production Error Safety:** `catchError` hides non-operational `500` error messages when `NODE_ENV=production`.
+
+---
+
+### 🧰 Express Helpers
+
+#### `catchAsync(fn)`
+Wraps Express route handlers so both async rejections and synchronous throws are forwarded to `next(err)`.
+
+```javascript
+import { catchAsync } from 'vanta-api';
+
+app.get('/items', catchAsync(async (req, res) => {
+  const data = await getItems();
+  res.json({ success: true, data });
+}));
+```
+
+#### `HandleERROR(message, statusCode)`
+Operational error class with `statusCode`, `status` (`'fail'` for 4xx, `'error'` for 5xx), and `isOperational = true`.
+
+```javascript
+import { HandleERROR } from 'vanta-api';
+
+if (!user) {
+  throw new HandleERROR('User not found', 404);
+}
+```
+
+#### `catchError(err, req, res, next)`
+Global Express error-handling middleware. Returns `{ success: false, message }` with `err.statusCode || 500`. In `NODE_ENV=production`, non-operational 5xx errors return `"Internal server error"` instead of leaking internal details.
+
+```javascript
+import { catchError } from 'vanta-api';
+
+app.use(catchError);
+```
+
+---
+
+### 🧪 Full Production Example
+
+```javascript
+import express from 'express';
+import ApiFeatures, { catchAsync, catchError, HandleERROR } from 'vanta-api';
+import Post from './models/Post.js';
+
+const app = express();
+
+app.get('/api/posts', catchAsync(async (req, res) => {
+  const features = new ApiFeatures(Post, req.query, {
+    role: req.user?.role || 'guest',
+  })
+    .filter()
+    .addManualFilters({ isPublished: true })
+    .search(['title', 'summary', 'tags'])
+    .sort()
+    .paginate()
+    .populate([
+      { path: 'author', select: 'name avatar' },
+      { path: 'comments', populate: { path: 'author', select: 'name' } },
+    ])
+    .limitFields('-__v');
+
+  const { count, pagination, data } = await features.execute({
+    allowDiskUse: true,
+    maxTimeMS: 8000,
+    collation: { locale: 'en', strength: 2 },
+  });
+
+  res.status(200).json({
+    success: true,
+    count,
+    pagination,
+    data,
+  });
+}));
+
+app.use(catchError);
+```
+
+---
+
+### 🔄 Migrating from v1.x to v2.0.0
+
+- **`guest.allowedPopulate` default changed from `["*"]` to `[]`:** If unauthenticated guests need to populate specific paths, explicitly allow them in `security-config.js` or `ApiFeatures.configure({ accessLevels: { guest: { allowedPopulate: ['category'] } } })`.
+- **Invalid populate targets now throw `HandleERROR(..., 400)`** instead of an unhandled `500` error.
+- **`maxPipelineStages` default unified to `50`** across default config, postinstall template, and `execute()`.
+- **`execute()` now includes `pagination`** when `.paginate()` is used (existing `success`, `count`, `data`/`cursor` fields remain unchanged).
+- **Windows `security-config.js` loading fixed:** If your custom `security-config.js` on Windows was previously silently ignored in v1, it will now load properly in v2.
+
+---
+---
+
 <h2 id="persian-documentation">🇮🇷 مستندات فارسی (Persian Documentation)</h2>
 
+### فهرست مطالب
+1. [نصب و راه‌اندازی](#-نصب-و-راهاندازی)
+2. [شروع سریع](#-شروع-سریع)
+3. [سازنده (Constructor) و تنظیمات](#%EF%B8%8F-سازنده-constructor-و-تنظیمات)
+4. [مرجع کامل متدها](#%EF%B8%8F-مرجع-کامل-متدها)
+   - [`filter()`](#1-متد-filter)
+   - [`addManualFilters(filters)`](#2-متد-addmanualfiltersfilters)
+   - [`search(fields)`](#3-متد-searchfields)
+   - [`sort()`](#4-متد-sort)
+   - [`limitFields(input)`](#5-متد-limitfieldsinput)
+   - [`paginate()`](#6-متد-paginate)
+   - [`populate(input)`](#7-متد-populateinput)
+   - [`addStage(stage)`](#8-متد-addstagestage)
+   - [`execute(options)`](#9-متد-executeoptions)
+5. [تنظیمات امنیتی (`security-config.js` و `ApiFeatures.configure`)](#%EF%B8%8F-تنظیمات-امنیتی)
+6. [مکانیزم‌های امنیتی داخلی](#-مکانیزمهای-امنیتی-داخلی)
+7. [ابزارهای کمکی Express (`catchAsync`, `HandleERROR`, `catchError`)](#-ابزارهای-کمکی-express)
+8. [نمونه کامل واقعی](#-نمونه-کامل-واقعی)
+9. [راهنمای ارتقا از نسخه ۱ به ۲](#-راهنمای-ارتقا-از-نسخه-۱-به-۲)
+
+---
+
 ### 📦 نصب و راه‌اندازی
+
 ```bash
 npm install vanta-api
 ```
-*نکته: پس از نصب، فایل `security-config.js` به صورت خودکار در روت پروژه شما ساخته می‌شود تا بتوانید تنظیمات امنیتی را شخصی‌سازی کنید.*
 
-### 🚀 شروع کار (نحوه استفاده)
+**پیش‌نیازها:**
+- Node.js با پشتیبانی از ESM (`"type": "module"`)
+- نسخه `mongoose` برابر `^7 || ^8 || ^9`
 
-پکیج Vanta API کوئری‌های ساده HTTP را دریافت کرده و آن‌ها را به Aggregation Pipeline های قدرتمند MongoDB تبدیل می‌کند و همزمان امنیت، تبدیل نوع داده‌ها (Type-Casting) و روابط تو در تو را مدیریت می‌کند.
+پس از نصب، اسکریپت `postinstall` به صورت خودکار فایل `security-config.js` را در روت پروژه شما می‌سازد (در صورتی که از قبل وجود نداشته باشد). علاوه بر فایل کانفیگ، می‌توانید تنظیمات را به صورت برنامه‌نویسی با `ApiFeatures.configure(...)` یا به صورت مجزا برای هر نمونه تعریف کنید.
+
+---
+
+### 🚀 شروع سریع
 
 ```javascript
 import express from 'express';
@@ -185,141 +529,421 @@ import User from './models/User.js';
 
 const app = express();
 
-app.get('/users', catchAsync(async (req, res, next) => {
-  // ۱. کلاس ApiFeatures را با مدل مانگوس، کوئری‌های URL و نقش کاربر مقداردهی کنید
-  const features = new ApiFeatures(User, req.query, 'admin')
+app.get('/users', catchAsync(async (req, res) => {
+  const features = new ApiFeatures(User, req.query, req.user?.role || 'guest')
     .filter()
+    .addManualFilters({ isDeleted: false })
     .search(['name', 'email', 'bio'])
     .sort()
-    .limitFields()
+    .paginate()
     .populate('role,profile')
-    .paginate();
+    .limitFields('-__v');
 
-  // ۲. پایپ‌لاین ساخته شده را اجرا کنید
   const result = await features.execute();
 
   res.status(200).json({
     success: true,
     count: result.count,
-    data: result.data
+    pagination: result.pagination,
+    data: result.data,
   });
 }));
 
-app.use(catchError); // میدلور مدیریت خطاهای سراسری
+app.use(catchError);
 ```
 
-### 🛠️ متدها و ویژگی‌ها
+---
 
-#### ۱. متد `filter()`
-داکیومنت‌ها را بر اساس پارامترهای URL فیلتر می‌کند. به صورت خودکار اپراتورهای مانگوس (مثل `$gt`, `$in`) را تشخیص داده و رشته‌ها را به عدد یا `ObjectId` تبدیل می‌کند.
+### ⚙️ سازنده (Constructor) و تنظیمات
 
-**نمونه‌های URL:**
-- `GET /users?status=active` (جستجوی دقیق)
-- `GET /users?age[gte]=18&age[lt]=30` (سن بزرگتر مساوی ۱۸ و کمتر از ۳۰)
-- `GET /users?categoryIds=id1,id2` (یافتن رکوردهایی که دسته‌بندی آن‌ها id1 یا id2 باشد)
-
-**نحوه استفاده در کد:**
 ```javascript
-features.filter();
+// روش اول: ارسال نقش کاربر به صورت رشته
+new ApiFeatures(Model, req.query, 'admin');
+
+// روش دوم: ارسال آبجکت تنظیمات (جدید در نسخه ۲)
+new ApiFeatures(Model, req.query, {
+  role: 'admin',
+  config: {
+    forbiddenFields: ['password', 'secretKey'],
+    accessLevels: {
+      admin: { maxLimit: 200, allowedPopulate: ['*'] },
+    },
+  },
+  logger: customLogger, // هر آبجکتی با متدهای { info, warn, error }
+});
 ```
 
-#### ۲. متد `search(fields)`
-در صورتی که پارامتر `q` در URL وجود داشته باشد، یک جستجوی متنی (Regex) بدون حساسیت به حروف کوچک و بزرگ روی فیلدهای مشخص شده انجام می‌دهد.
+| پارامتر | نوع | پیش‌فرض | توضیحات |
+| :--- | :--- | :--- | :--- |
+| `model` | `Mongoose.Model` | الزامی | مدل Mongoose که پایپ‌لاین روی آن اجرا می‌شود. |
+| `query` | `Object` | `{}` | معمولاً `req.query` اکسپرس. یک کپی از آن گرفته می‌شود تا آبجکت اصلی تغییر نکند. |
+| `roleOrOptions` | `string \| Object` | `'guest'` | رشته نقش کاربر (اگر در `accessLevels` نباشد به `'guest'` برمی‌گردد) یا آبجکت `{ role, config, logger }`. |
 
-**نمونه URL:**
-- `GET /users?q=john`
+**کلیدهای رزروشده در کوئری** (که به صورت خودکار از `filter()` کنار گذاشته می‌شوند): `page`، `limit`، `sort`، `fields`، `populate`، `q`.
 
-**نحوه استفاده در کد:**
+---
+
+### 🛠️ مرجع کامل متدها
+
+تمامی متدهای ساخت پایپ‌لاین `this` برمی‌گردانند و قابلیت زنجیره‌سازی (Chaining) دارند.
+
+#### 1. متد `filter()`
+پارامترهای کوئری URL را به مرحله امن `$match` در MongoDB تبدیل می‌کند.
+
+**فرمت‌های پشتیبانی‌شده در URL:**
+- **تطابق دقیق:** `GET /users?status=active` ← `{ status: 'active' }`
+- **اپراتورهای کروشه‌ای:** `GET /users?age[gte]=18&age[lt]=30` ← `{ age: { $gte: 18, $lt: 30 } }`
+- **آبجکت‌های تو در تو (پارسر `qs` اکسپرس):** `req.query = { age: { gte: '18', lt: '30' } }` ← `{ age: { $gte: 18, $lt: 30 } }`
+- **مقادیر جداشده با کاما (`$in`):** `GET /users?status=active,pending` ← `{ status: { $in: ['active', 'pending'] } }`
+- **`$in` و `$nin` تک‌مقداری:** `GET /users?status[in]=active` ← `{ status: { $in: ['active'] } }` (تبدیل خودکار به آرایه برای جلوگیری از خطای MongoDB)
+- **اپراتور `regex` (با محافظت ReDoS):** `GET /users?name[regex]=^ali`
+- **اپراتورهای `exists` و `size`:** `GET /users?deletedAt[exists]=false&tags[size]=3`
+- **بولین و `null`:** `GET /users?active=true&deletedAt=null`
+
+**تبدیل نوع هوشمند بر اساس Schema (جدید در نسخه ۲):**
+متد `filter()` نوع هر فیلد را از اسکیمای Mongoose شما می‌خواند:
+- فیلدهای `ObjectId`: رشته‌های معتبر ۲۴ کاراکتری به `Types.ObjectId` تبدیل می‌شوند (حتی اگر نام فیلد به `Id` ختم نشود، مثل `author` یا `role`).
+- فیلدهای `String`: رشته‌های عددی مثل کد پستی (`"12345"`) یا کد محصول به صورت رشته باقی می‌مانند و اشتباهاً عدد نمی‌شوند.
+- فیلدهای `Number`، `Boolean` و `Date`: به نوع دقیق خود تبدیل می‌شوند.
+- فیلدهای داینامیک/ناشناخته: با حالت fallback امن عمل می‌کند و شماره‌های با صفر اول (مثل `"09123456789"`) و شناسه‌های عددی بیش از ۱۵ رقم را به صورت رشته حفظ می‌کند تا دقت آن‌ها از بین نرود.
+
+---
+
+#### 2. متد `addManualFilters(filters)`
+فیلترهای اجباری سمت بک‌اند را تزریق می‌کند که کلاینت هیچ راهی برای دور زدن آن‌ها ندارد.
+
+- چه **قبل** و چه **بعد** از `filter()` صدا زده شود به درستی اعمال می‌شود.
+- نمونه‌های `Date`، `RegExp` و `ObjectId` را بدون دست‌کاری حفظ می‌کند.
+- کلیدهای منطقی کوتاه (`and` ← `$and`، `or` ← `$or`، `nor` ← `$nor`) را نرمال‌سازی می‌کند.
+- چون این فیلترها از سمت سرور تزریق می‌شوند، محدودیت `forbiddenFields` روی آن‌ها اعمال نمی‌شود (در حالی که کوئری کلاینت همچنان کاملاً فیلتر می‌شود).
+
 ```javascript
+features
+  .filter()
+  .addManualFilters({
+    isDeleted: false,
+    tenantId: req.user.tenantId,
+    createdAt: { $gte: new Date('2026-01-01') },
+    or: [{ visibility: 'public' }, { owner: req.user._id }],
+  });
+```
+
+---
+
+#### 3. متد `search(fields)`
+در صورت وجود پارامتر `q` در URL، یک جستجوی `$regex` بدون حساسیت به حروف کوچک و بزرگ روی فیلدهای مشخص‌شده انجام می‌دهد.
+
+- تمام کاراکترهای خاص Regex را Escape می‌کند تا امکان تزریق Regex وجود نداشته باشد.
+- فیلدهای موجود در `forbiddenFields` (از جمله مسیرهای تو در تو) به صورت خودکار نادیده گرفته می‌شوند.
+
+```javascript
+// GET /users?q=ali.reza
 features.search(['firstName', 'lastName', 'email']);
 ```
 
-#### ۳. متد `sort()`
-داکیومنت‌ها را بر اساس پارامتر `sort` مرتب می‌کند. برای مرتب‌سازی نزولی (برعکس) از علامت منفی `-` استفاده کنید.
+---
 
-**نمونه‌های URL:**
-- `GET /users?sort=createdAt` (صعودی - از قدیم به جدید)
-- `GET /users?sort=-price,rating` (مرتب‌سازی نزولی قیمت، و سپس صعودی امتیاز)
+#### 4. متد `sort()`
+مرحله `$sort` را از روی `req.query.sort` می‌سازد.
 
-**نحوه استفاده در کد:**
+- علامت `-` برای مرتب‌سازی نزولی (`-1`) و بدون علامت یا `+` برای صعودی (`1`).
+- پشتیبانی از چند فیلد با کاما و مسیرهای نقطه‌دار (`profile.score`).
+- **امنیت:** مرتب‌سازی روی هر فیلدی که در `forbiddenFields` باشد (حتی به صورت تو در تو مثل `author.password`) مسدود است.
+
 ```javascript
+// GET /users?sort=-createdAt,name
 features.sort();
 ```
 
-#### ۴. متد `limitFields()`
-فیلدهای خاصی را برای بازگرداندن در خروجی انتخاب یا حذف می‌کند. این متد به شدت به فیلدهای ممنوعه (`forbiddenFields`) در تنظیمات امنیتی شما پایبند است (مثلاً پسورد تحت هیچ شرایطی برگردانده نمی‌شود).
+---
 
-**نمونه‌های URL:**
-- `GET /users?fields=name,email` (فقط نام و ایمیل را برگردان)
-- `GET /users?fields=-phone,-address` (همه چیز را برگردان به جز شماره تماس و آدرس)
+#### 5. متد `limitFields(input)`
+کنترل فیلدهای خروجی (`$project`) به همراه حذف قطعی `forbiddenFields` (`$unset`).
 
-**نحوه استفاده در کد:**
+- **انتخاب فیلدها:** `GET /users?fields=name,email`
+- **حذف فیلدها:** `GET /users?fields=-phone,-address`
+- **ترکیب تنظیمات توسعه‌دهنده با کلاینت (نسخه ۲):**
+  - می‌توانید بنویسید `features.limitFields('-__v')` و کلاینت هم بزند `?fields=name,email`؛ بدون هیچ خطایی با هم ترکیب می‌شوند.
+  - اما اگر خود کلاینت انتخاب و حذف را قاطی کند (`?fields=name,-email`)، خطای `HandleERROR` با کد `400` برگردانده می‌شود.
+- **سازگار با `populate()`:** حتی اگر `limitFields()` قبل از `populate()` صدا زده شود، به صورت خودکار `$project` و `$unset` بعد از `$lookup` قرار می‌گیرند تا شناسه‌های رابطه قبل از join حذف نشوند.
+
+---
+
+#### 6. متد `paginate()`
+مراحل `$skip` و `$limit` را بر اساس `page` و `limit` اضافه می‌کند.
+
+- مقادیر پیش‌فرض: `page = 1` و `limit = 10`.
+- سقف `limit` هرگز از `accessLevels[userRole].maxLimit` فراتر نمی‌رود.
+- مقادیر غیرعددی برای `page` یا `limit` خطای `400` می‌دهند.
+- با فراخوانی این متد، خروجی `execute()` شامل آبجکت آماده `pagination` خواهد بود:
+
 ```javascript
-features.limitFields();
+{
+  total: 125,
+  page: 2,
+  limit: 20,
+  totalPages: 7,
+  hasNextPage: true,
+  hasPrevPage: true
+}
 ```
 
-#### ۵. متد `paginate()`
-نتایج را با استفاده از پارامترهای `page` و `limit` صفحه‌بندی می‌کند. محدودیت‌ها هرگز نمی‌توانند از سقف تعیین شده (`maxLimit`) برای نقش آن کاربر در فایل کانفیگ فراتر بروند.
+---
 
-**نمونه URL:**
-- `GET /users?page=2&limit=20` (صفحه دوم، ۲۰ رکورد)
+#### 7. متد `populate(input)`
+عملکرد `.populate()` مانگوس را داخل Aggregation Pipeline با `$lookup`، `$unwind` و `$map`/`$mergeObjects` پیاده‌سازی می‌کند.
 
-**نحوه استفاده در کد:**
+**روش‌های استفاده:**
 ```javascript
-features.paginate();
-```
+// ۱. رشته جداشده با کاما
+features.populate('role,profile');
 
-#### ۶. متد `populate(input)`
-رفتار متد `.populate()` مانگوس را در داخل Aggregation شبیه‌سازی می‌کند. از روابط عمیق (Nested) و انتخاب فیلدهای خاص در جداول دیگر پشتیبانی می‌کند.
+// ۲. مسیر نقطه‌دار برای روابط تو در تو
+features.populate('comments.author.role');
 
-**نمونه URL:**
-- `GET /users?populate=comments,profile`
-
-**نحوه استفاده در کد:**
-```javascript
-// می‌توانید مقادیر را از URL بگیرید یا به صورت دستی در کد وارد کنید:
+// ۳. آبجکت و آرایه به سبک Mongoose (با select و populate چندسطحی)
 features.populate([
-  { path: 'author', select: 'name avatar' },
-  { path: 'comments', populate: { path: 'likes' } }
+  { path: 'role', select: 'title permissions' },
+  { path: 'profile', select: '-internalNotes' },
+  {
+    path: 'comments',
+    select: 'text createdAt author',
+    populate: {
+      path: 'author',
+      select: 'name avatar role',
+      populate: { path: 'role', select: 'title' },
+    },
+  },
 ]);
-```
 
-#### ۷. متد `addManualFilters(filters)`
-به شما اجازه می‌دهد فیلترهای هاردکد شده در سمت بک‌اند را به کوئری تزریق کنید. کاربر نمی‌تواند این فیلترها را از طریق URL دور بزند.
-
-**نحوه استفاده در کد:**
-```javascript
-features.addManualFilters({ 
-  isDeleted: false,
-  tenantId: req.user.tenantId
+// ۴. تعیین دستی ref یا نام کالکشن (اختیاری)
+features.populate({
+  path: 'assignee',
+  ref: 'User',
+  collection: 'app_users',
+  isArray: false,
+  select: 'name email',
 });
 ```
 
-#### ۸. متد `execute(options)`
-پایپ‌لاین نهایی را در دیتابیس اجرا کرده و همزمان تعداد کل رکوردهای یافت شده (Count) را محاسبه می‌کند.
-در داده‌های بسیار عظیم، از Cursor ها پشتیبانی می‌کند تا سرور دچار افت سرعت یا پر شدن حافظه نشود.
+همچنین پارامتر `req.query.populate` (مثل `?populate=role,comments.author`) به صورت خودکار خوانده و بدون تکرار با ورودی متد ادغام می‌شود.
 
-**نحوه استفاده در کد:**
+**ویژگی‌های مهم نسخه ۲ در `populate`:**
+- استفاده از نام واقعی کالکشن در دیتابیس (`registeredModel.collection.name`).
+- **حذف همیشگی `forbiddenFields`** (مثل `password`) از تمامی داکیومنت‌های populateشده در تمام سطوح، **حتی زمانی که `select` مشخص نشده باشد**.
+- بررسی دسترسی `allowedPopulate` برای نقش فعلی کاربر.
+- پشتیبانی کامل از روابط سه‌سطحی و عمیق‌تر داخل آرایه‌ها، و حذف رفرنس‌های `null` (داکیومنت‌های حذف‌شده) از آرایه‌های populateشده.
+- پرتاب `HandleERROR(..., 400)` در صورت نامعتبر بودن نام مدل.
+
+---
+
+#### 8. متد `addStage(stage)`
+اضافه کردن هر مرحله دلخواه MongoDB Aggregation به پایپ‌لاین.
+
+```javascript
+features.addStage({
+  $addFields: {
+    fullName: { $concat: ['$firstName', ' ', '$lastName'] },
+  },
+});
+```
+
+---
+
+#### 9. متد `execute(options)`
+کوئری شمارش کل (`count`) و کوئری اصلی داده‌ها را به صورت **موازی (`Promise.all`)** اجرا می‌کند.
+
 ```javascript
 const result = await features.execute({
-  useCursor: false, // برای دریافت مستقیم آبجکت کرسر این مقدار را true کنید
-  batchSize: 100,
-  allowDiskUse: true
+  useCursor: false,       // اگر true باشد، به جای آرایه data یک Cursor برمی‌گرداند
+  batchSize: 100,         // اندازه batch در حالت Cursor
+  allowDiskUse: false,    // اجازه استفاده از دیسک برای عملیات سنگین
+  maxTimeMS: 10000,       // محدودیت زمانی (میلی‌ثانیه) برای هر دو کوئری count و data
+  readConcern: 'majority',// سطح Read Concern مانگودی‌بی
+  collation: { locale: 'fa' }, // تنظیم Collation (مثلاً برای مرتب‌سازی فارسی)
+  debug: false,           // اگر true باشد، پایپ‌لاین ساخته‌شده را لاگ می‌گیرد
 });
-// داکیومنت‌ها در result.data قرار می‌گیرند
-// تعداد کل رکوردها در result.count است
 ```
 
-### ⚙️ تنظیمات امنیتی (`security-config.js`)
-در روت پروژه شما یک فایل کانفیگ وجود دارد که می‌توانید در آن سطوح دسترسی، فیلدهای ممنوعه و محدودیت‌ها را تعریف کنید:
+**ساختار خروجی در حالت عادی (`useCursor: false`):**
+```javascript
+{
+  success: true,
+  count: 42,
+  pagination: { // در صورت فراخوانی paginate()
+    total: 42,
+    page: 1,
+    limit: 10,
+    totalPages: 5,
+    hasNextPage: true,
+    hasPrevPage: false,
+  },
+  data: [ /* لیست داکیومنت‌ها */ ],
+}
+```
+
+**ساختار خروجی در حالت Cursor (`useCursor: true`):**
+```javascript
+{
+  success: true,
+  count: 42,
+  pagination: { /* ... */ },
+  cursor: AggregationCursor, // قابل پیمایش با: for await (const doc of result.cursor) { ... }
+}
+```
+
+---
+
+### 🛡️ تنظیمات امنیتی
+
+#### روش اول: فایل `security-config.js` در روت پروژه (بارگذاری خودکار)
 ```javascript
 export const securityConfig = {
-  // فیلدهایی که هرگز نباید به کاربر کلاینت ارسال شوند
-  forbiddenFields: ["password", "resetToken"],
+  // اپراتورهای مجاز از سمت URL کلاینت
+  allowedOperators: [
+    'eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'nin', 'regex', 'exists', 'size', 'or', 'and'
+  ],
+
+  // فیلدهایی که در filter، sort، search، limitFields و تمام populateها مسدود هستند
+  forbiddenFields: ['password', 'resetToken', 'refreshToken'],
+
+  // حداکثر طول مجاز الگوی $regex از سمت کلاینت
+  maxRegexLength: 100,
+
+  // حداکثر تعداد مراحل مجاز در پایپ‌لاین
+  maxPipelineStages: 50,
+
+  // سطح دسترسی هر نقش
   accessLevels: {
-    guest: { maxLimit: 20, allowedPopulate: ["category"] }, // مهمان
-    user: { maxLimit: 50, allowedPopulate: ["*"] }, // کاربر عادی
-    admin: { maxLimit: 1000, allowedPopulate: ["*"] }, // ادمین
-  }
+    guest: { maxLimit: 20, allowedPopulate: [] },
+    user: { maxLimit: 50, allowedPopulate: ['category', 'author'] },
+    admin: { maxLimit: 1000, allowedPopulate: ['*'] },
+    superAdmin: { maxLimit: 1000, allowedPopulate: ['*'] },
+  },
 };
 ```
+
+#### روش دوم: تنظیم سراسری با کد (`ApiFeatures.configure`)
+```javascript
+import ApiFeatures from 'vanta-api';
+
+ApiFeatures.configure({
+  forbiddenFields: ['password', 'twoFactorSecret'],
+  maxPipelineStages: 60,
+  accessLevels: {
+    guest: { maxLimit: 25, allowedPopulate: ['category'] },
+  },
+});
+```
+
+#### روش سوم: تنظیم اختصاصی برای یک روت (Per-Instance)
+```javascript
+const features = new ApiFeatures(Product, req.query, {
+  role: req.user?.role || 'guest',
+  config: {
+    accessLevels: {
+      guest: { maxLimit: 10, allowedPopulate: ['brand'] },
+    },
+  },
+});
+```
+
+---
+
+### 🔒 مکانیزم‌های امنیتی داخلی
+
+1. **جلوگیری از NoSQL Injection:** کلیدهای شروع‌شده با `$` (مثل `$where`، `$accumulator`، `$function`) حذف می‌شوند و فقط اپراتورهای لیست `allowedOperators` پذیرفته می‌شوند.
+2. **محافظت در برابر Prototype Pollution:** کلیدهای `__proto__`، `constructor` و `prototype` در تمام بخش‌های پکیج نادیده گرفته می‌شوند.
+3. **محافظت کامل از فیلدهای حساس تو در تو:** اگر `'password'` در `forbiddenFields` باشد، مسیرهای `password`، `user.password`، `author.password` و `comments.author.password` در `filter()`، `sort()`، `search()` و `limitFields()` مسدود و در `populate()` حذف می‌شوند.
+4. **محافظت در برابر ReDoS:** کوئری‌های `$regex` از نظر حداکثر طول (`maxRegexLength`)، معتبر بودن سینتکس و الگوهای مخرب (مثل `(a+)+`) بررسی می‌شوند و متد `search()` کاراکترهای خاص را Escape می‌کند.
+5. **محافظت در برابر حملات سنگین روی دیتابیس:** اعمال `maxPipelineStages` و `maxTimeMS` روی هر دو کوئری شمارش و دریافت داده.
+6. **مخفی‌سازی خطاهای داخلی در Production:** میدلور `catchError` در حالت `NODE_ENV=production` جزئیات خطاهای غیرعملیاتی `500` را به کاربر نمایش نمی‌دهد.
+
+---
+
+### 🧰 ابزارهای کمکی Express
+
+#### `catchAsync(fn)`
+کنترلرهای Express را پوشش می‌دهد و هم خطاهای `async` و هم خطاهای سنکرون را به `next(err)` ارسال می‌کند.
+
+```javascript
+import { catchAsync } from 'vanta-api';
+
+app.get('/items', catchAsync(async (req, res) => {
+  const data = await getItems();
+  res.json({ success: true, data });
+}));
+```
+
+#### `HandleERROR(message, statusCode)`
+کلاس خطای عملیاتی با فیلدهای `statusCode`، `status` (`'fail'` برای 4xx و `'error'` برای 5xx) و `isOperational = true`.
+
+```javascript
+import { HandleERROR } from 'vanta-api';
+
+if (!user) {
+  throw new HandleERROR('کاربر یافت نشد', 404);
+}
+```
+
+#### `catchError(err, req, res, next)`
+میدلور مدیریت خطای سراسری Express که پاسخ `{ success: false, message }` برمی‌گرداند و در محیط `production` پیام خطاهای غیرعملیاتی ۵۰۰ را با `"Internal server error"` جایگزین می‌کند.
+
+```javascript
+import { catchError } from 'vanta-api';
+
+app.use(catchError);
+```
+
+---
+
+### 🧪 نمونه کامل واقعی
+
+```javascript
+import express from 'express';
+import ApiFeatures, { catchAsync, catchError } from 'vanta-api';
+import Post from './models/Post.js';
+
+const app = express();
+
+app.get('/api/posts', catchAsync(async (req, res) => {
+  const features = new ApiFeatures(Post, req.query, {
+    role: req.user?.role || 'guest',
+  })
+    .filter()
+    .addManualFilters({ isPublished: true })
+    .search(['title', 'summary', 'tags'])
+    .sort()
+    .paginate()
+    .populate([
+      { path: 'author', select: 'name avatar' },
+      { path: 'comments', populate: { path: 'author', select: 'name' } },
+    ])
+    .limitFields('-__v');
+
+  const { count, pagination, data } = await features.execute({
+    allowDiskUse: true,
+    maxTimeMS: 8000,
+    collation: { locale: 'fa' },
+  });
+
+  res.status(200).json({
+    success: true,
+    count,
+    pagination,
+    data,
+  });
+}));
+
+app.use(catchError);
+```
+
+---
+
+### 🔄 راهنمای ارتقا از نسخه ۱ به ۲
+
+- **تغییر پیش‌فرض `guest.allowedPopulate` از `["*"]` به `[]`:** برای امنیت پیش‌فرض، کاربران مهمان دیگر اجازه populate همه روابط را ندارند. اگر نیاز دارید مهمان بتواند رابطه‌ای را populate کند، آن را در `security-config.js` یا با `ApiFeatures.configure(...)` مجاز کنید.
+- **خطای `400` برای مدل نامعتبر در `populate`:** به جای کرش ۵۰۰، یک `HandleERROR` با کد `400` پرتاب می‌شود.
+- **یکسان‌سازی `maxPipelineStages` روی `50`:** در تمام فایل‌های پیش‌فرض و `execute()` هماهنگ شد.
+- **افزودن `pagination` در خروجی `execute()`:** در صورت استفاده از `.paginate()`، آبجکت `pagination` در کنار `count` و `data` برگردانده می‌شود.
+- **رفع مشکل لود `security-config.js` در ویندوز:** اگر قبلاً روی ویندوز فایل کانفیگ شما بی‌صدا نادیده گرفته می‌شد، در نسخه ۲ به درستی بارگذاری می‌شود.
