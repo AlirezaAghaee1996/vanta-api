@@ -14,7 +14,9 @@ Advanced, security-first MongoDB/Mongoose Aggregation query builder and Express 
 1. [Installation](#-installation)
 2. [Quick Start](#-quick-start)
 3. [Constructor & Options](#%EF%B8%8F-constructor--options)
-4. [Complete Method Reference](#%EF%B8%8F-complete-method-reference)
+4. [Method Order & Performance Guide](#-method-order--performance-guide)
+5. [All Accepted Input Types (Cheat Sheet)](#-all-accepted-input-types-cheat-sheet)
+6. [Complete Method Reference](#%EF%B8%8F-complete-method-reference)
    - [`filter()`](#1-filter)
    - [`addManualFilters(filters)`](#2-addmanualfiltersfilters)
    - [`search(fields)`](#3-searchfields)
@@ -24,11 +26,11 @@ Advanced, security-first MongoDB/Mongoose Aggregation query builder and Express 
    - [`populate(input)`](#7-populateinput)
    - [`addStage(stage)`](#8-addstagestage)
    - [`execute(options)`](#9-executeoptions)
-5. [Security Configuration (`security-config.js` & `ApiFeatures.configure`)](#%EF%B8%8F-security-configuration)
-6. [Built-in Security Guarantees](#-built-in-security-guarantees)
-7. [Express Helpers (`catchAsync`, `HandleERROR`, `catchError`)](#-express-helpers)
-8. [Full Production Example](#-full-production-example)
-9. [Migrating from v1.x to v2.0.0](#-migrating-from-v1x-to-v200)
+7. [Security Configuration (`security-config.js` & `ApiFeatures.configure`)](#%EF%B8%8F-security-configuration)
+8. [Built-in Security Guarantees](#-built-in-security-guarantees)
+9. [Express Helpers (`catchAsync`, `HandleERROR`, `catchError`)](#-express-helpers)
+10. [Common Usage Patterns & Full Production Example](#-full-production-example)
+11. [Migrating from v1.x to v2.0.0](#-migrating-from-v1x-to-v200)
 
 ---
 
@@ -106,6 +108,58 @@ new ApiFeatures(Model, req.query, {
 | `roleOrOptions` | `string \| Object` | `'guest'` | Either a role string (must exist in `accessLevels`, otherwise falls back to `'guest'`) or an options object `{ role, config, logger }`. |
 
 **Reserved query keys** (automatically excluded from `filter()`): `page`, `limit`, `sort`, `fields`, `populate`, `q`.
+
+---
+
+### ⚡ Method Order & Performance Guide
+
+Because Vanta API builds a MongoDB Aggregation Pipeline stage by stage, **the order in which you chain methods matters** for both correctness and speed:
+
+```javascript
+// ✅ Recommended default order (fastest & most accurate)
+const features = new ApiFeatures(User, req.query, 'admin')
+  .filter()               // 1. $match early — uses indexes and shrinks dataset
+  .addManualFilters(...)  // 2. Merges into $match (works before OR after filter())
+  .search([...])          // 3. $match ($or regex) on remaining documents
+  .sort()                 // 4. $sort BEFORE paginate() so sorting spans all matches
+  .paginate()             // 5. $skip + $limit BEFORE populate() so $lookup only runs on current page!
+  .populate(...)          // 6. $lookup on only the 10–20 paginated documents
+  .limitFields('-__v');   // 7. $project + $unset at the end (auto-deferred if called before populate())
+```
+
+**Important Ordering Rules:**
+- **`sort()` MUST come before `paginate()`:** If you call `paginate()` first, MongoDB slices 10 unsorted documents and only sorts those 10 instead of sorting the entire matched set.
+- **`paginate()` before `populate()` is dramatically faster:** `$lookup` runs only on the documents of the current page instead of every matching document in the collection.
+- **Exception — sorting or filtering on a populated field:** If clients need `?sort=author.name` or you need a custom `$match` on a populated relation, place `populate()` **before** `sort()` / `addStage({ $match: ... })`, and keep `paginate()` after `sort()`:
+  ```javascript
+  new ApiFeatures(Post, req.query, 'admin')
+    .filter()
+    .populate('author')
+    .sort()       // Can now sort by author.name
+    .paginate()
+    .limitFields();
+  ```
+- **Order-independent helpers:**
+  - `addManualFilters()` works identically whether called **before or after** `filter()`.
+  - `limitFields()` works safely even if called **before** `populate()` (Vanta API automatically moves `$project`/`$unset` after `$lookup`).
+
+---
+
+### 📋 All Accepted Input Types (Cheat Sheet)
+
+| Method | Accepted Input Types | Examples |
+| :--- | :--- | :--- |
+| `new ApiFeatures(model, query, roleOrOptions)` | `model`: Mongoose Model<br>`query`: plain object (`req.query`)<br>`roleOrOptions`: `string` \| `{ role?, config?, logger? }` | `new ApiFeatures(User, req.query, 'admin')`<br>`new ApiFeatures(User, req.query, { role: 'user', config: {...}, logger })` |
+| `.filter()` | No arguments (reads `req.query`):<br>• Exact value (`?status=active`)<br>• Bracket op (`?age[gte]=18`)<br>• Nested object (`{ age: { gte: '18' } }`)<br>• Comma list (`?tags=js,node`)<br>• Single/multi `$in`/`$nin` (`?id[in]=1`) | `features.filter()` |
+| `.addManualFilters(filters)` | Plain object containing:<br>• Exact values & Mongo operators (`$gte`, `$in`, ...)<br>• `Date`, `RegExp`, `ObjectId` instances<br>• Logical shorthands `and` / `or` / `nor` or `$and` / `$or` / `$nor` | `features.addManualFilters({ isDeleted: false, createdAt: { $gte: new Date() }, or: [{ a: 1 }, { b: 2 }] })` |
+| `.search(fields)` | `string[]` (array of field names / dotted paths; reads `req.query.q`) | `features.search(['name', 'email', 'profile.bio'])` |
+| `.sort()` | No arguments (reads `req.query.sort`: comma-separated fields, optional `-` or `+` prefix, supports dotted paths) | URL: `?sort=-price,rating,+createdAt,author.name` |
+| `.limitFields(input)` | Optional `string` (comma-separated include or `-` exclude fields; merged with `req.query.fields`) | `features.limitFields()`<br>`features.limitFields('name,email')`<br>`features.limitFields('-__v,-internalNotes')` |
+| `.paginate()` | No arguments (reads numeric `req.query.page` & `req.query.limit`) | URL: `?page=2&limit=20` |
+| `.populate(input)` | • `string` (single path, comma-separated, or dot-path)<br>• `string[]` (array of paths)<br>• `Object`: `{ path, select?, populate?, ref?, modelName?, collection?, from?, isArray? }`<br>• `Array<string \| Object>` (mixed array)<br>• Also reads `req.query.populate` | `features.populate('role')`<br>`features.populate('role,profile')`<br>`features.populate('comments.author.role')`<br>`features.populate(['role', { path: 'comments', select: 'text', populate: 'author' }])` |
+| `.addStage(stage)` | Any MongoDB aggregation stage object (`$addFields`, `$group`, `$match`, `$unwind`, ...) | `features.addStage({ $addFields: { isAdult: { $gte: ['$age', 18] } } })` |
+| `.execute(options)` | Optional `{ useCursor?, batchSize?, allowDiskUse?, maxTimeMS?, readConcern?, collation?, debug? }` | `await features.execute({ allowDiskUse: true, collation: { locale: 'en' } })` |
+| `ApiFeatures.configure(config)` | Partial `securityConfig` object (deep-merges `accessLevels`) | `ApiFeatures.configure({ forbiddenFields: ['password', 'pin'] })` |
 
 ---
 
@@ -488,7 +542,9 @@ app.use(catchError);
 1. [نصب و راه‌اندازی](#-نصب-و-راهاندازی)
 2. [شروع سریع](#-شروع-سریع)
 3. [سازنده (Constructor) و تنظیمات](#%EF%B8%8F-سازنده-constructor-و-تنظیمات)
-4. [مرجع کامل متدها](#%EF%B8%8F-مرجع-کامل-متدها)
+4. [ترتیب پیشنهادی متدها و بهینه‌سازی](#-ترتیب-پیشنهادی-متدها-و-بهینهسازی)
+5. [جدول کامل انواع ورودی‌های مجاز برای هر متد](#-جدول-کامل-انواع-ورودیهای-مجاز-برای-هر-متد)
+6. [مرجع کامل متدها](#%EF%B8%8F-مرجع-کامل-متدها)
    - [`filter()`](#1-متد-filter)
    - [`addManualFilters(filters)`](#2-متد-addmanualfiltersfilters)
    - [`search(fields)`](#3-متد-searchfields)
@@ -498,11 +554,11 @@ app.use(catchError);
    - [`populate(input)`](#7-متد-populateinput)
    - [`addStage(stage)`](#8-متد-addstagestage)
    - [`execute(options)`](#9-متد-executeoptions)
-5. [تنظیمات امنیتی (`security-config.js` و `ApiFeatures.configure`)](#%EF%B8%8F-تنظیمات-امنیتی)
-6. [مکانیزم‌های امنیتی داخلی](#-مکانیزمهای-امنیتی-داخلی)
-7. [ابزارهای کمکی Express (`catchAsync`, `HandleERROR`, `catchError`)](#-ابزارهای-کمکی-express)
-8. [نمونه کامل واقعی](#-نمونه-کامل-واقعی)
-9. [راهنمای ارتقا از نسخه ۱ به ۲](#-راهنمای-ارتقا-از-نسخه-۱-به-۲)
+7. [تنظیمات امنیتی (`security-config.js` و `ApiFeatures.configure`)](#%EF%B8%8F-تنظیمات-امنیتی)
+8. [مکانیزم‌های امنیتی داخلی](#-مکانیزمهای-امنیتی-داخلی)
+9. [ابزارهای کمکی Express (`catchAsync`, `HandleERROR`, `catchError`)](#-ابزارهای-کمکی-express)
+10. [نمونه کامل واقعی](#-نمونه-کامل-واقعی)
+11. [راهنمای ارتقا از نسخه ۱ به ۲](#-راهنمای-ارتقا-از-نسخه-۱-به-۲)
 
 ---
 
@@ -580,6 +636,58 @@ new ApiFeatures(Model, req.query, {
 | `roleOrOptions` | `string \| Object` | `'guest'` | رشته نقش کاربر (اگر در `accessLevels` نباشد به `'guest'` برمی‌گردد) یا آبجکت `{ role, config, logger }`. |
 
 **کلیدهای رزروشده در کوئری** (که به صورت خودکار از `filter()` کنار گذاشته می‌شوند): `page`، `limit`، `sort`، `fields`، `populate`، `q`.
+
+---
+
+### ⚡ ترتیب پیشنهادی متدها و بهینه‌سازی
+
+از آنجا که Vanta API یک MongoDB Aggregation Pipeline را مرحله‌به‌مرحله می‌سازد، **ترتیب صدا زدن متدها هم روی درستی نتیجه و هم روی سرعت اجرا اثر مستقیم دارد**:
+
+```javascript
+// ✅ ترتیب پیشنهادی استاندارد (سریع‌ترین و دقیق‌ترین حالت)
+const features = new ApiFeatures(User, req.query, 'admin')
+  .filter()               // ۱. $match در ابتدا — استفاده از ایندکس و کاهش سریع رکوردها
+  .addManualFilters(...)  // ۲. ادغام در $match (قبل یا بعد از filter() فرقی ندارد)
+  .search([...])          // ۳. جستجوی متنی روی رکوردهای فیلترشده
+  .sort()                 // ۴. مرتب‌سازی حتماً قبل از paginate()
+  .paginate()             // ۵. صفحه‌بندی قبل از populate() تا $lookup فقط روی همین صفحه اجرا شود
+  .populate(...)          // ۶. $lookup فقط روی ۱۰–۲۰ رکورد صفحه فعلی!
+  .limitFields('-__v');   // ۷. انتخاب/حذف فیلدها در انتها (اگر قبل populate هم باشد خودکار منتقل می‌شود)
+```
+
+**قوانین مهم ترتیب:**
+- **`sort()` حتماً قبل از `paginate()` باشد:** اگر `paginate()` جلوتر باشد، مانگودی‌بی اول ۱۰ رکورد نامرتب جدا می‌کند و فقط همان ۱۰ تا را مرتب می‌کند نه کل جدول را!
+- **`paginate()` قبل از `populate()` سرعت را چند برابر می‌کند:** چون `$lookup` به جای کل دیتابیس، فقط روی رکوردهای همان صفحه اجرا می‌شود.
+- **استثنا — مرتب‌سازی یا فیلتر روی فیلدِ populateشده:** اگر نیاز دارید مثلاً با `?sort=author.name` مرتب کنید یا با `addStage({ $match: ... })` روی رابطه فیلتر بزنید، باید `populate()` را **قبل از** `sort()` بگذارید و `paginate()` را بعد از `sort()`:
+  ```javascript
+  new ApiFeatures(Post, req.query, 'admin')
+    .filter()
+    .populate('author')
+    .sort()       // حالا می‌تواند روی author.name مرتب کند
+    .paginate()
+    .limitFields();
+  ```
+- **متدهایی که ترتیبشان انعطاف‌پذیر است:**
+  - `addManualFilters()` چه **قبل** و چه **بعد** از `filter()` صدا زده شود یکسان عمل می‌کند.
+  - `limitFields()` حتی اگر **قبل** از `populate()` صدا زده شود، به صورت خودکار به بعد از `$lookup` منتقل می‌شود تا شناسه‌ها حذف نشوند.
+
+---
+
+### 📋 جدول کامل انواع ورودی‌های مجاز برای هر متد
+
+| متد | انواع ورودی مجاز | نمونه‌های استفاده |
+| :--- | :--- | :--- |
+| `new ApiFeatures(model, query, roleOrOptions)` | `model`: مدل Mongoose<br>`query`: آبجکت ساده (`req.query`)<br>`roleOrOptions`: `string` \| `{ role?, config?, logger? }` | `new ApiFeatures(User, req.query, 'admin')`<br>`new ApiFeatures(User, req.query, { role: 'user', config: {...}, logger })` |
+| `.filter()` | بدون آرگومان (از `req.query` می‌خواند):<br>• مقدار دقیق (`?status=active`)<br>• اپراتور کروشه‌ای (`?age[gte]=18`)<br>• آبجکت تو در تو (`{ age: { gte: '18' } }`)<br>• لیست کامایی (`?tags=js,node`)<br>• تک/چندمقداری `$in`/`$nin` (`?id[in]=1`) | `features.filter()` |
+| `.addManualFilters(filters)` | آبجکت شامل:<br>• مقادیر دقیق و اپراتورهای مانگو (`$gte`, `$in`, ...)<br>• نمونه‌های `Date`، `RegExp` و `ObjectId`<br>• کلیدهای منطقی `and` / `or` / `nor` یا `$and` / `$or` / `$nor` | `features.addManualFilters({ isDeleted: false, createdAt: { $gte: new Date() }, or: [{ a: 1 }, { b: 2 }] })` |
+| `.search(fields)` | `string[]` (آرایه‌ای از نام فیلدها یا مسیرهای نقطه‌دار؛ از `req.query.q` می‌خواند) | `features.search(['name', 'email', 'profile.bio'])` |
+| `.sort()` | بدون آرگومان (از `req.query.sort` می‌خواند: فیلدهای جداشده با کاما، با پیشوند اختیاری `-` یا `+` و مسیر نقطه‌دار) | URL: `?sort=-price,rating,+createdAt,author.name` |
+| `.limitFields(input)` | رشته اختیاری `string` (فیلدهای انتخابی یا حذفی با `-` جداشده با کاما؛ با `req.query.fields` ترکیب می‌شود) | `features.limitFields()`<br>`features.limitFields('name,email')`<br>`features.limitFields('-__v,-internalNotes')` |
+| `.paginate()` | بدون آرگومان (از `req.query.page` و `req.query.limit` عددی می‌خواند) | URL: `?page=2&limit=20` |
+| `.populate(input)` | • `string` (تک‌مسیر، جداشده با کاما، یا نقطه‌دار)<br>• `string[]` (آرایه رشته‌ها)<br>• `Object`: `{ path, select?, populate?, ref?, modelName?, collection?, from?, isArray? }`<br>• `Array<string \| Object>` (آرایه ترکیبی)<br>• همچنین `req.query.populate` را می‌خواند | `features.populate('role')`<br>`features.populate('role,profile')`<br>`features.populate('comments.author.role')`<br>`features.populate(['role', { path: 'comments', select: 'text', populate: 'author' }])` |
+| `.addStage(stage)` | هر آبجکت مرحله Aggregation مانگودی‌بی (`$addFields`، `$group`، `$match`، `$unwind` و...) | `features.addStage({ $addFields: { isAdult: { $gte: ['$age', 18] } } })` |
+| `.execute(options)` | آبجکت اختیاری `{ useCursor?, batchSize?, allowDiskUse?, maxTimeMS?, readConcern?, collation?, debug? }` | `await features.execute({ allowDiskUse: true, collation: { locale: 'fa' } })` |
+| `ApiFeatures.configure(config)` | آبجکت جزئی از `securityConfig` (ادغام عمقی `accessLevels`) | `ApiFeatures.configure({ forbiddenFields: ['password', 'pin'] })` |
 
 ---
 
