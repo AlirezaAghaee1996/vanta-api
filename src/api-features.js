@@ -50,6 +50,7 @@ export class ApiFeatures {
     this.manualFilters = {};
     this.useCursor = false;
     this._pagination = null;
+    this._filterCalled = false;
     this._filterStageIndex = -1;
     this._projectStageIndex = -1;
     this._unsetForbiddenStageIndex = -1;
@@ -75,6 +76,7 @@ export class ApiFeatures {
   }
 
   filter() {
+    this._filterCalled = true;
     const rawQueryFilters = this._parseQueryFilters();
     const normalizedQueryFilters =
       this._normalizeLogicalOperators(rawQueryFilters);
@@ -114,12 +116,24 @@ export class ApiFeatures {
       );
 
       // If filter() was already called, keep the $match stage in sync
-      if (this._filterStageIndex >= 0) {
+      if (this._filterCalled) {
         const sanitizedManual = this._sanitizeFilters(this.manualFilters);
-        const existingMatch = this.pipeline[this._filterStageIndex].$match || {};
-        this.pipeline[this._filterStageIndex] = {
-          $match: this._deepMergeFilters(existingMatch, sanitizedManual),
-        };
+        if (Object.keys(sanitizedManual).length) {
+          if (this._filterStageIndex >= 0) {
+            const existingMatch =
+              this.pipeline[this._filterStageIndex].$match || {};
+            this.pipeline[this._filterStageIndex] = {
+              $match: this._deepMergeFilters(existingMatch, sanitizedManual),
+            };
+          } else {
+            this._filterStageIndex = 0;
+            this.pipeline.unshift({ $match: sanitizedManual });
+            if (this._projectStageIndex >= 0) this._projectStageIndex += 1;
+            if (this._unsetForbiddenStageIndex >= 0) {
+              this._unsetForbiddenStageIndex += 1;
+            }
+          }
+        }
       }
     }
 

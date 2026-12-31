@@ -53,6 +53,20 @@ export function castScalarValue(val, { fieldPath = "", key = "", schema = null, 
     return val;
   }
 
+  // Operator-specific types take precedence over the target field's schema type
+  if (key === "$size") {
+    if (typeof val === "string" && /^[0-9]+$/.test(val)) {
+      return Number(val);
+    }
+    return val;
+  }
+
+  if (key === "$exists") {
+    if (val === "true" || val === true) return true;
+    if (val === "false" || val === false) return false;
+    return val;
+  }
+
   const schemaType = getSchemaFieldType(schema, fieldPath);
 
   if (val === "null") return null;
