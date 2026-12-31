@@ -323,3 +323,11 @@ export const securityConfig = {
   }
 };
 ```
+---
+
+## 🌐 Maintained by Vanta Academy | توسعه‌یافته در آکادمی وانتا
+
+- **Website (EN):** [vantaacademy.com/en](https://vantaacademy.com/en)
+- **وب‌سایت (فارسی):** [vantaacademy.com/fa](https://vantaacademy.com/fa)
+- **Founder / Author:** [Alireza Aghaee (علیرضا آقایی)](https://vantaacademy.com/fa/founder)
+- **Backend & Node.js Guides:** [Vanta Academy Technical Blog](https://vantaacademy.com/en/blog)
